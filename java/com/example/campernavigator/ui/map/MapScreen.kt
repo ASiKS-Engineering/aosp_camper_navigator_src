@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowLeft
 import androidx.compose.material.icons.automirrored.filled.ArrowRight
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.RoundaboutLeft
 import androidx.compose.material.icons.filled.RoundaboutRight
 import androidx.compose.material.icons.filled.Straight
@@ -1220,6 +1221,21 @@ fun MapScreen(
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
+                            }
+                        }
+                        // Recognised by the camera (overrides the map database)
+                        if (uiState.speedLimitSource == com.example.campernavigator.service.SpeedLimitSource.CAMERA) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = Color.Black.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(top = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PhotoCamera,
+                                    contentDescription = "Kamera",
+                                    tint = Color.White,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp).size(14.dp)
+                                )
                             }
                         }
                     }

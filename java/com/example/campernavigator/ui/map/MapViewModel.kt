@@ -26,6 +26,8 @@ import com.example.campernavigator.service.Route
 import com.example.campernavigator.service.RoutingService
 import com.example.campernavigator.service.SearchResult
 import com.example.campernavigator.service.SearchService
+import com.example.campernavigator.service.SpeedLimitResolver
+import com.example.campernavigator.service.SpeedLimitSource
 import com.example.campernavigator.service.TrafficEvent
 import com.example.campernavigator.worker.MapImportWorker
 import com.example.campernavigator.worker.VehicleImportWorker
@@ -90,6 +92,8 @@ data class MapUiState(
     val currentBearing: Float = 0f,
     val currentSpeed: Float = 0f,
     val currentSpeedLimit: Int? = null,
+    /** Where [currentSpeedLimit] comes from: map database or a sign recognised by the camera (wins). */
+    val speedLimitSource: SpeedLimitSource = SpeedLimitSource.NONE,
     val isAdvisorySpeed: Boolean = false,
     val suggestedZoom: Double? = null,
     val remainingDistance: Double? = null,
@@ -159,6 +163,13 @@ private const val DEMO_TICK_MS = 250L
 private const val DEMO_MAX_TURN_DEG_PER_S = 120f
 private const val ROUTE_SEARCH_WINDOW = 200
 
+/** Sent by HailoVision (device/brcm/rpi5/hailo/vision) for a confirmed speed limit sign; "speed" 0 = end of limit. */
+private const val ACTION_CAMERA_SPEED_LIMIT = "com.asiks.hailovision.action.SPEED_LIMIT"
+/** Only HailoVision holds it, so no other app can fake a sign. */
+private const val PERMISSION_CAMERA_SPEED_LIMIT = "com.asiks.hailovision.permission.SEND_SPEED_LIMIT"
+private const val ROAD_INFO_INTERVAL_MS = 1000L
+private const val NEXT_SPEED_LIMIT_LOOKAHEAD_M = 2000.0
+
 data class SnapResult(val position: LatLng, val bearing: Float, val isSnapped: Boolean)
 
 class MapViewModel(
@@ -211,6 +222,51 @@ class MapViewModel(
         override fun onReceive(context: Context, intent: Intent) {
             lastRealFix?.let { LastPositionStore.save(graphHopperEngine.context, it, sync = true) }
         }
+    }
+
+    // Speed limit: path 1 = map database, path 2 = camera (Hailo-8). Only touched on the main thread.
+    private val speedLimitResolver = SpeedLimitResolver()
+    // Street and map limit at the current position, refreshed on a worker thread at most every second.
+    @Volatile private var roadStreet: String? = null
+    @Volatile private var roadMapLimit: Int? = null
+    @Volatile private var roadInfoMillis = 0L
+
+    private val cameraSpeedLimitReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val speed = intent.getIntExtra("speed", -1)
+            if (speed < 0) return
+            FileLogger.log("SpeedLimit: camera sign ${if (speed == 0) "end" else speed} " +
+                "(${intent.getStringExtra("label")}, ${intent.getFloatExtra("score", 0f)})")
+            speedLimitResolver.onCameraSign(speed)
+            _uiState.update { publishSpeedLimit(it) }
+        }
+    }
+
+    /** Street and map limit at [position]; suspends on the routing index, so call it off the main thread. */
+    private suspend fun refreshRoadInfo(position: LatLng) {
+        val now = System.currentTimeMillis()
+        if (now - roadInfoMillis < ROAD_INFO_INTERVAL_MS) return
+        roadInfoMillis = now
+        if (_uiState.value.activeRegionId == null) {
+            roadStreet = null
+            roadMapLimit = null
+            return
+        }
+        roadStreet = routingService.getStreetName(position)
+        roadMapLimit = routingService.getSpeedLimit(position)
+    }
+
+    /** Feeds the position into the speed limit logic. [routeLimit] is the limit of the route segment, if navigating. */
+    private fun applySpeedLimit(state: MapUiState, position: LatLng, routeLimit: Int?): MapUiState {
+        speedLimitResolver.onPosition(position, roadStreet, routeLimit ?: roadMapLimit)
+        speedLimitResolver.takeClearReason()?.let { FileLogger.log("SpeedLimit: camera value dropped ($it)") }
+        return publishSpeedLimit(state)
+    }
+
+    private fun publishSpeedLimit(state: MapUiState): MapUiState {
+        val r = speedLimitResolver.resolve()
+        if (state.currentSpeedLimit == r.limit && state.speedLimitSource == r.source) return state
+        return state.copy(currentSpeedLimit = r.limit, speedLimitSource = r.source, isAdvisorySpeed = false)
     }
 
     private fun checkInitialNetworkStatus(context: Context): Boolean {
@@ -323,6 +379,13 @@ class MapViewModel(
             shutdownReceiver,
             IntentFilter(Intent.ACTION_SHUTDOWN),
             Context.RECEIVER_NOT_EXPORTED
+        )
+        graphHopperEngine.context.applicationContext.registerReceiver(
+            cameraSpeedLimitReceiver,
+            IntentFilter(ACTION_CAMERA_SPEED_LIMIT),
+            PERMISSION_CAMERA_SPEED_LIMIT,
+            null,
+            Context.RECEIVER_EXPORTED
         )
 
         startLocationTracking()
@@ -561,7 +624,8 @@ class MapViewModel(
             val snapResult = if (isActive) {
                 SnapResult(routingService.snapToRoad(rawLatLng), safeBearing, false)
             } else SnapResult(rawLatLng, safeBearing, false)
-            
+            refreshRoadInfo(snapResult.position)
+
             withContext(Dispatchers.Main) {
                 // ALTITUDE FILTER: We ignore jumps to exactly 0.0m (often sign of lost 3D fix)
                 val newAlt = if (location.altitude != 0.0) {
@@ -580,6 +644,8 @@ class MapViewModel(
                 if (_uiState.value.isNavigating) {
                     updateRouteProgress(snapResult.position)
                     checkNavigationInstructions(snapResult.position)
+                } else {
+                    _uiState.update { applySpeedLimit(it, snapResult.position, null) }
                 }
             }
         }
@@ -650,6 +716,8 @@ class MapViewModel(
             currentInstructionSign = null,
             currentStreetName = null,
             distanceToNextInstruction = null,
+            nextSpeedLimit = null,
+            distanceToNextSpeedLimit = null,
             remainingDistance = null,
             remainingTime = null,
             routeProjection = null,
@@ -705,6 +773,7 @@ class MapViewModel(
                 diff = diff.coerceIn(-maxStep, maxStep)
                 shownBearing = (shownBearing + diff + 360f) % 360f
                 val tickBearing = shownBearing
+                refreshRoadInfo(current)
                 withContext(Dispatchers.Main) {
                     updateRouteProgress(current) { it.copy(
                         snappedLocation = current,
@@ -770,7 +839,7 @@ class MapViewModel(
         val route = _uiState.value.currentRoute
         val points = route?.points
         if (route == null || points == null || points.size < 2) {
-            _uiState.update(base)
+            _uiState.update { applySpeedLimit(base(it), position, null) }
             return
         }
 
@@ -805,7 +874,26 @@ class MapViewModel(
         val next = instructions.getOrNull(nextIdx)
         val following = instructions.getOrNull(nextIdx + 1)
 
-        _uiState.update { state -> base(state).copy(
+        // Path 1 along the route: limit of the current segment and the next different one ahead.
+        val speedLimits = route.speedLimits
+        val routeLimit = speedLimits.firstOrNull { bestSeg >= it.startPointIndex && bestSeg < it.endPointIndex }?.speed
+        var nextLimit: Int? = null
+        var distanceToNextLimit: Double? = null
+        speedLimits.firstOrNull { it.startPointIndex > bestSeg && it.speed != routeLimit }?.let { upcomingLimit ->
+            var d = calculateDistance(projection, b)
+            for (i in bestSeg + 1 until minOf(upcomingLimit.startPointIndex, points.size - 1)) {
+                d += calculateDistance(points[i], points[i + 1])
+                if (d > NEXT_SPEED_LIMIT_LOOKAHEAD_M) break
+            }
+            if (d <= NEXT_SPEED_LIMIT_LOOKAHEAD_M) {
+                nextLimit = upcomingLimit.speed
+                distanceToNextLimit = d
+            }
+        }
+
+        _uiState.update { state -> applySpeedLimit(base(state), position, routeLimit).copy(
+            nextSpeedLimit = nextLimit,
+            distanceToNextSpeedLimit = distanceToNextLimit,
             lastRoutePointIndex = bestSeg,
             routeProjection = projection,
             isSnappedToRoute = true,
@@ -1036,6 +1124,10 @@ class MapViewModel(
         if (isLocationTrackingActive) locationProvider.stopLocationUpdates()
         try {
             graphHopperEngine.context.applicationContext.unregisterReceiver(shutdownReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            graphHopperEngine.context.applicationContext.unregisterReceiver(cameraSpeedLimitReceiver)
         } catch (_: IllegalArgumentException) {
         }
     }
