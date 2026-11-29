@@ -1,0 +1,111 @@
+package com.example.campernavigator.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import org.maplibre.android.geometry.LatLng
+
+class SpeedLimitResolverTest {
+
+    private val lat0 = 48.0
+    private val mPerDeg = 111_320.0
+
+    /** Position [m] meters north of the start. */
+    private fun at(m: Double) = LatLng(lat0 + m / mPerDeg, 11.0)
+
+    /** Drives north from [from] to [to] meters in 10 m steps. */
+    private fun SpeedLimitResolver.drive(from: Double, to: Double, street: String?, map: Int?) {
+        var m = from
+        while (m <= to) {
+            onPosition(at(m), street, map)
+            m += 10.0
+        }
+    }
+
+    @Test
+    fun mapLimitIsShownWithoutCameraSign() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        assertEquals(SpeedLimitResolver.Result(80, SpeedLimitSource.MAP), r.resolve())
+    }
+
+    @Test
+    fun cameraSignWinsOverMap() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        r.onCameraSign(50)
+        r.drive(100.0, 1000.0, "B2", 80)
+        assertEquals(SpeedLimitResolver.Result(50, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
+    fun endSignFallsBackToMap() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        r.onCameraSign(50)
+        r.drive(100.0, 300.0, "B2", 80)
+        r.onCameraSign(0)
+        assertEquals(SpeedLimitResolver.Result(80, SpeedLimitSource.MAP), r.resolve())
+    }
+
+    @Test
+    fun streetChangeAfterGraceDropsCameraValue() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        r.onCameraSign(50)
+        r.drive(100.0, 400.0, "B2", 80)
+        r.drive(410.0, 450.0, "Hauptstrasse", 80)
+        assertEquals(SpeedLimitSource.MAP, r.resolve().source)
+        assertEquals("street B2 -> Hauptstrasse", r.takeClearReason())
+        assertNull(r.takeClearReason())
+    }
+
+    @Test
+    fun mapChangeWithinGraceIsAdopted() {
+        // The map section boundary lies a bit behind the sign: the new map value becomes the reference.
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        r.onCameraSign(50)
+        r.drive(100.0, 200.0, "B2", 70)
+        r.drive(210.0, 1000.0, "B2", 70)
+        assertEquals(SpeedLimitResolver.Result(50, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
+    fun mapChangeAfterGraceDropsCameraValue() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "B2", 80)
+        r.onCameraSign(50)
+        r.drive(100.0, 500.0, "B2", 80)
+        r.drive(510.0, 520.0, "B2", 100)
+        assertEquals(SpeedLimitResolver.Result(100, SpeedLimitSource.MAP), r.resolve())
+    }
+
+    @Test
+    fun cameraValueExpiresAfterMaxDistanceAndRepeatRefreshes() {
+        val r = SpeedLimitResolver()
+        r.onCameraSign(50)
+        r.drive(0.0, 1500.0, "B2", 80)
+        r.onCameraSign(50) // seen again
+        r.drive(1510.0, 3000.0, "B2", 80)
+        assertEquals(SpeedLimitSource.CAMERA, r.resolve().source)
+        r.drive(3010.0, 3600.0, "B2", 80)
+        assertEquals(SpeedLimitResolver.Result(80, SpeedLimitSource.MAP), r.resolve())
+    }
+
+    @Test
+    fun positionJumpIsNoDrivenDistance() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, null, null)
+        r.onCameraSign(30)
+        r.onPosition(at(5000.0), null, null) // jump, e.g. demo drive ended
+        assertEquals(SpeedLimitResolver.Result(30, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
+    fun nothingKnown() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 50.0, null, null)
+        assertEquals(SpeedLimitResolver.Result(null, SpeedLimitSource.NONE), r.resolve())
+    }
+}

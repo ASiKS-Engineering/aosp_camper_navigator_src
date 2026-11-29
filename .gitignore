@@ -1,0 +1,21 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+.DS_Store
+
+# Build outputs and crash logs
+*.apk
+*.aab
+temp_apk/
+hs_err_pid*.log
+replay_pid*.log
+
+# Agent notes
+.artifacts/
