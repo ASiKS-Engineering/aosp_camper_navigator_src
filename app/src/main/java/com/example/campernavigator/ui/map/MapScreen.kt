@@ -1130,117 +1130,7 @@ fun MapScreen(
                 horizontalAlignment = Alignment.End
             ) {
             // Speed Limit Sign
-            Box(contentAlignment = Alignment.BottomEnd) {
-                // Next Speed Limit Preview (Shadow)
-                uiState.nextSpeedLimit?.let { nextLimit ->
-                    val displayedNextLimit = if (uiState.isMphEnabled) {
-                        (nextLimit * 0.621371).toInt()
-                    } else {
-                        nextLimit
-                    }
-                    
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.offset(x = (-38).dp, y = (-32).dp)
-                    ) {
-                        // Distance to next speed limit (Now attached to the preview sign)
-                        uiState.distanceToNextSpeedLimit?.let { dist ->
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = Color.Black.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(bottom = 2.dp)
-                            ) {
-                                Text(
-                                    text = "${dist.toInt()} m",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        Surface(
-                            modifier = Modifier.size(64.dp),
-                            shape = androidx.compose.foundation.shape.CircleShape,
-                            color = Color.White.copy(alpha = 0.9f),
-                            border = androidx.compose.foundation.BorderStroke(6.dp, Color.Gray)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "$displayedNextLimit",
-                                    color = Color.Gray,
-                                    style = MaterialTheme.typography.headlineLarge,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Current Speed Limit Sign
-                uiState.currentSpeedLimit?.let { limit ->
-                    val displayedLimit = if (uiState.isMphEnabled) {
-                        (limit * 0.621371).toInt()
-                    } else {
-                        limit
-                    }
-                    
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (uiState.isAdvisorySpeed) {
-                            // Richtgeschwindigkeit (Blaues Schild, quadratisch)
-                            Surface(
-                                modifier = Modifier.size(64.dp),
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color(0xFF003399), // Autobahn-Blau
-                                border = androidx.compose.foundation.BorderStroke(2.dp, Color.White)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "$displayedLimit",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.headlineLarge,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        } else {
-                            // Standard speed limit (white sign, red border, round)
-                            Surface(
-                                modifier = Modifier.size(64.dp),
-                                shape = androidx.compose.foundation.shape.CircleShape,
-                                color = Color.White,
-                                border = androidx.compose.foundation.BorderStroke(6.dp, Color.Red),
-                                tonalElevation = 4.dp
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "$displayedLimit",
-                                        color = Color.Black,
-                                        style = MaterialTheme.typography.headlineLarge,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
-                            }
-                        }
-                        // Recognised by the camera (overrides the map database)
-                        if (uiState.speedLimitSource == com.example.campernavigator.service.SpeedLimitSource.CAMERA) {
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = Color.Black.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(top = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PhotoCamera,
-                                    contentDescription = "Kamera",
-                                    tint = Color.White,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp).size(14.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            SpeedLimitSigns(uiState)
 
             // Location / Re-center Button
             AnimatedVisibility(
@@ -1271,6 +1161,17 @@ fun MapScreen(
             }
         }
     }
+
+        // Speed limit also on the home screen (the right action column exists only in FULLSCREEN)
+        if (uiState.navigationUiMode == NavigationUiMode.HOME) {
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 60.dp, end = 16.dp)
+                    .align(Alignment.BottomEnd)
+            ) {
+                SpeedLimitSigns(uiState)
+            }
+        }
 
     // Elevation & Scale Card
         Row(
@@ -3363,6 +3264,126 @@ fun RouteSummaryCard(route: com.example.campernavigator.service.Route, onClear: 
                         tint = Color.White,
                         modifier = Modifier.size(24.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Current speed limit sign (red, or blue for an advisory speed) with the camera marker when the
+ * Hailo-8 recognised it, plus the grey preview of the next limit on the route.
+ * Shown in both UI modes: in FULLSCREEN in the right action column, in HOME bottom right.
+ */
+@Composable
+private fun SpeedLimitSigns(uiState: MapUiState) {
+    Box(contentAlignment = Alignment.BottomEnd) {
+        // Next Speed Limit Preview (Shadow)
+        uiState.nextSpeedLimit?.let { nextLimit ->
+            val displayedNextLimit = if (uiState.isMphEnabled) {
+                (nextLimit * 0.621371).toInt()
+            } else {
+                nextLimit
+            }
+            
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.offset(x = (-38).dp, y = (-32).dp)
+            ) {
+                // Distance to next speed limit (Now attached to the preview sign)
+                uiState.distanceToNextSpeedLimit?.let { dist ->
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = Color.Black.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    ) {
+                        Text(
+                            text = "${dist.toInt()} m",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.size(64.dp),
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    color = Color.White.copy(alpha = 0.9f),
+                    border = androidx.compose.foundation.BorderStroke(6.dp, Color.Gray)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "$displayedNextLimit",
+                            color = Color.Gray,
+                            style = MaterialTheme.typography.headlineLarge,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Current Speed Limit Sign
+        uiState.currentSpeedLimit?.let { limit ->
+            val displayedLimit = if (uiState.isMphEnabled) {
+                (limit * 0.621371).toInt()
+            } else {
+                limit
+            }
+            
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (uiState.isAdvisorySpeed) {
+                    // Richtgeschwindigkeit (Blaues Schild, quadratisch)
+                    Surface(
+                        modifier = Modifier.size(64.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF003399), // Autobahn-Blau
+                        border = androidx.compose.foundation.BorderStroke(2.dp, Color.White)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "$displayedLimit",
+                                color = Color.White,
+                                style = MaterialTheme.typography.headlineLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                } else {
+                    // Standard speed limit (white sign, red border, round)
+                    Surface(
+                        modifier = Modifier.size(64.dp),
+                        shape = androidx.compose.foundation.shape.CircleShape,
+                        color = Color.White,
+                        border = androidx.compose.foundation.BorderStroke(6.dp, Color.Red),
+                        tonalElevation = 4.dp
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "$displayedLimit",
+                                color = Color.Black,
+                                style = MaterialTheme.typography.headlineLarge,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+                // Recognised by the camera (overrides the map database)
+                if (uiState.speedLimitSource == com.example.campernavigator.service.SpeedLimitSource.CAMERA) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = Color.Black.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoCamera,
+                            contentDescription = "Kamera",
+                            tint = Color.White,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp).size(14.dp)
+                        )
+                    }
                 }
             }
         }
