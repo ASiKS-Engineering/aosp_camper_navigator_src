@@ -25,7 +25,10 @@ class SearchService(
 ) {
     suspend fun search(query: String, bias: LatLng? = null): List<SearchResult> = withContext(Dispatchers.IO) {
         val encodedQuery = URLEncoder.encode(query, StandardCharsets.UTF_8.toString())
-        val baseUrl = "https://photon.komoot.io/api/?q=${encodedQuery}&limit=10"
+        // Photon only knows these result languages; anything else gets the local names.
+        val lang = java.util.Locale.getDefault().language.takeIf { it in setOf("de", "en", "fr") }
+        val baseUrl = "https://photon.komoot.io/api/?q=${encodedQuery}&limit=10" +
+            (lang?.let { "&lang=$it" } ?: "")
         val url = if (bias != null) {
             "$baseUrl&lat=${bias.latitude}&lon=${bias.longitude}"
         } else {
@@ -98,6 +101,7 @@ class SearchService(
             }
             results
         } catch (e: Exception) {
+            android.util.Log.e("SearchService", "Search failed", e)
             emptyList()
         }
     }
@@ -108,7 +112,10 @@ class SearchService(
 
         try {
             val response = okHttpClient.newCall(request).execute()
-            if (!response.isSuccessful) return@withContext null
+            if (!response.isSuccessful) {
+                android.util.Log.e("SearchService", "Reverse geocode failed: ${response.code}")
+                return@withContext null
+            }
 
             val jsonString = response.body?.string() ?: return@withContext null
             val root = JSONObject(jsonString)
@@ -129,6 +136,7 @@ class SearchService(
                 }
             }
         } catch (e: Exception) {
+            android.util.Log.e("SearchService", "Reverse geocode failed", e)
             null
         }
     }

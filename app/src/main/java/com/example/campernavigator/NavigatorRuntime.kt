@@ -196,8 +196,19 @@ object NavigatorRuntime {
         "NavigatorRuntime.initialize must be called before accessing shared state"
     }
 
+    // Photon (komoot) answers the default "okhttp/x.y" User-Agent with 403 Forbidden,
+    // so every online request of the app identifies itself.
     private val sharedAppHttpClient: OkHttpClient by lazy {
-        OkHttpClient()
+        val context = requireContext()
+        val version = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull() ?: "1.0"
+        val userAgent = "CamperNavigator/$version (Android ${android.os.Build.VERSION.RELEASE})"
+        OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().header("User-Agent", userAgent).build())
+            }
+            .build()
     }
 
     private val sharedMapTileClient: OkHttpClient by lazy {
