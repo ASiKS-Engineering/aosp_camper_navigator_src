@@ -153,6 +153,8 @@ import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -198,12 +200,38 @@ private const val CAMERA_PADDING_GLIDE_MS = 450L
 // Layout changes (e.g. the keyboard appearing/disappearing) often come in bursts; only the last one counts.
 private const val LAYOUT_PADDING_DEBOUNCE_MS = 150L
 
-// AR view (top left, FULLSCREEN only): width share of the panel and how the map makes room for it.
-private const val AR_PANEL_WIDTH_FRACTION = 0.58f
-// The map starts sliding right this much earlier than the AR view appears, so the CCP is out of the way.
-private const val AR_MAP_SHIFT_LEAD_M = 30.0
+// FULLSCREEN overlay layout shared by the AR view placement.
+private val OVERLAY_MARGIN = 16.dp
+// Speed display and left panel start right of the route progress bar.
+private val OVERLAY_SIDE_START = 48.dp
+private val MANEUVER_BOX_WIDTH = 340.dp
+// Kept free at the bottom left for the collapsed left panel and the street name bar (incl. margins).
+private val AR_BOTTOM_RESERVE = 112.dp
+
+// AR view (FULLSCREEN only): the map glides right to make room, then the view appears; on hiding, the
+// view disappears and the map glides back. The glide eases in and out (MapLibre's own padding animation
+// is linear, which starts and stops abruptly).
+private const val AR_MAP_GLIDE_MS = 1200
+private const val AR_FADE_MS = 150
 // Moving this much beyond the show distance away from the latched maneuver (reroute, wrong turn) releases it.
 private const val AR_RELEASE_MARGIN_M = 20.0
+
+/** Position of the AR view in the FULLSCREEN overlay box: [left] edge and [width] (16:9), top at OVERLAY_MARGIN. */
+private data class ArPanelBounds(val left: Dp, val width: Dp) {
+    val right: Dp get() = left + width
+}
+
+/**
+ * The AR view only covers map area: right of the speed display ([speedWidth]: widest value incl. unit),
+ * left of the maneuver box and above the collapsed left panel. It sits next to the maneuver box.
+ */
+private fun arPanelBounds(boxWidth: Dp, boxHeight: Dp, speedWidth: Dp): ArPanelBounds {
+    val right = boxWidth - MANEUVER_BOX_WIDTH - OVERLAY_MARGIN * 2
+    val minLeft = OVERLAY_SIDE_START + speedWidth + OVERLAY_MARGIN
+    val maxHeight = boxHeight - OVERLAY_MARGIN - AR_BOTTOM_RESERVE
+    val width = minOf(right - minLeft, maxHeight * (16f / 9f)).coerceAtLeast(0.dp)
+    return ArPanelBounds(right - width, width)
+}
 
 /**
  * Maneuver the AR view (or the map shift for it) is latched to, or null. It latches once the next maneuver
@@ -374,23 +402,47 @@ fun MapScreen(
     val arSettings = uiState.arSettings
     val arEligible = arSettings.enabled && uiState.isNavigating && uiState.currentRoute != null &&
         uiState.routeProjection != null && uiState.navigationUiMode == NavigationUiMode.FULLSCREEN
-    // Not States: derived from uiState during composition only.
-    val arViewLatch = remember { arrayOfNulls<LatLng>(1) }
-    val arShiftLatch = remember { arrayOfNulls<LatLng>(1) }
-    arViewLatch[0] = arLatchFor(arViewLatch[0], arEligible, uiState.currentManeuverLocation,
-        uiState.distanceToNextInstruction, arSettings.showDistanceM.toDouble())
-    arShiftLatch[0] = arLatchFor(arShiftLatch[0], arEligible, uiState.currentManeuverLocation,
-        uiState.distanceToNextInstruction, arSettings.showDistanceM + AR_MAP_SHIFT_LEAD_M)
-    val arShown = arEligible && (arSettings.alwaysShow || arViewLatch[0] != null)
-    val arMapShifted = arEligible && (arSettings.alwaysShow || arShiftLatch[0] != null)
+    // Not a State: derived from uiState during composition only.
+    val arLatch = remember { arrayOfNulls<LatLng>(1) }
+    // The glide starts early by the distance driven during it, so the view appears at about showDistanceM.
+    val arGlideLeadM = uiState.currentSpeed.coerceAtLeast(0f) * AR_MAP_GLIDE_MS / 1000.0
+    arLatch[0] = arLatchFor(arLatch[0], arEligible, uiState.currentManeuverLocation,
+        uiState.distanceToNextInstruction, arSettings.showDistanceM + arGlideLeadM)
+    val arMapShifted = arEligible && (arSettings.alwaysShow || arLatch[0] != null)
+    // Set once the map has glided aside; the AR view appears only then and disappears before the glide back.
+    var arMapReady by remember { mutableStateOf(false) }
+    val arShown = arMapShifted && arMapReady
     // Read by the padding functions, which also run from listeners registered in an earlier composition.
     val arMapShift = remember { booleanArrayOf(false) }
     arMapShift[0] = arMapShifted
 
-    /** Left map padding that centers the CCP in the area right of the AR panel (panel + its 16 dp margin + gap). */
-    fun arShiftLeft(width: Int): Int =
-        (width * AR_PANEL_WIDTH_FRACTION + 24f * android.content.res.Resources.getSystem().displayMetrics.density)
-            .roundToInt()
+    // Widest speed display ("888 km/h"), so the AR view never covers it whatever the speed.
+    val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
+    val speedTextMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val speedValueStyle = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Bold)
+    val speedUnitStyle = MaterialTheme.typography.labelLarge
+    val speedWidth = remember(overlayDensity, speedValueStyle, speedUnitStyle, uiState.isMphEnabled) {
+        with(overlayDensity) {
+            speedTextMeasurer.measure("888", speedValueStyle).size.width.toDp() + 4.dp +
+                speedTextMeasurer.measure(if (uiState.isMphEnabled) "mph" else "km/h", speedUnitStyle).size.width.toDp()
+        }
+    }
+    // System bar insets of the overlay box, for the map padding (read outside composition as well).
+    val overlayInsets = remember { intArrayOf(0, 0, 0, 0) }
+    val overlayLayoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+    WindowInsets.systemBars.let { bars ->
+        overlayInsets[0] = bars.getLeft(overlayDensity, overlayLayoutDirection)
+        overlayInsets[1] = bars.getTop(overlayDensity)
+        overlayInsets[2] = bars.getRight(overlayDensity, overlayLayoutDirection)
+        overlayInsets[3] = bars.getBottom(overlayDensity)
+    }
+
+    /** Left map padding that centers the CCP in the map area right of the AR view. */
+    fun arShiftLeft(width: Int, height: Int): Int = with(overlayDensity) {
+        val boxWidth = (width - overlayInsets[0] - overlayInsets[2]).toDp()
+        val boxHeight = (height - overlayInsets[1] - overlayInsets[3]).toDp()
+        overlayInsets[0] + arPanelBounds(boxWidth, boxHeight, speedWidth).right.roundToPx()
+    }
 
 	fun calculateNavigationSafeArea(
 		mode: NavigationUiMode,
@@ -408,7 +460,7 @@ fun MapScreen(
 
 			NavigationUiMode.FULLSCREEN -> {
 				NavigationSafeArea(
-					left = if (arMapShift[0]) arShiftLeft(width) else 0,
+					left = if (arMapShift[0]) arShiftLeft(width, height) else 0,
 					top = (height * 0.33f).roundToInt()
 				)
 			}
@@ -660,37 +712,42 @@ fun MapScreen(
         return area.left to area.top
     }
 
-    /** Moves the map padding smoothly; a plain setPadding makes the map content jump. */
-    suspend fun glidePaddingTo(targetLeft: Int, targetTop: Int, durationMs: Long) {
+    /**
+     * Moves the map padding smoothly along [easing]; a plain setPadding makes the map content jump.
+     * The padding is set frame by frame: MapLibre's own paddingWhileTracking animation is linear,
+     * which starts and stops abruptly.
+     */
+    suspend fun glidePaddingTo(
+        targetLeft: Int,
+        targetTop: Int,
+        durationMs: Long,
+        easing: androidx.compose.animation.core.Easing = androidx.compose.animation.core.FastOutSlowInEasing
+    ) {
         val map = mapInstance ?: return
         val from = map.padding
         if (from[0] == targetLeft && from[1] == targetTop && from[2] == 0 && from[3] == 0) return
         val lc = map.locationComponent
-        val tracking = lc.isLocationComponentActivated && lc.cameraMode != CameraMode.NONE
-        if (tracking) {
-            lc.paddingWhileTracking(
-                doubleArrayOf(targetLeft.toDouble(), targetTop.toDouble(), 0.0, 0.0),
-                durationMs
-            )
-            delay(durationMs + 50)
-        } else {
-            androidx.compose.animation.core.animate(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = androidx.compose.animation.core.tween(
-                    durationMillis = durationMs.toInt(),
-                    easing = androidx.compose.animation.core.FastOutSlowInEasing
-                )
-            ) { f, _ ->
-                map.setPadding(
-                    (from[0] + (targetLeft - from[0]) * f).toInt(),
-                    (from[1] + (targetTop - from[1]) * f).toInt(),
-                    (from[2] * (1f - f)).toInt(),
-                    (from[3] * (1f - f)).toInt()
-                )
+        fun setPadding(p: DoubleArray) {
+            // While tracking, only paddingWhileTracking moves the camera without waiting for the next fix.
+            if (lc.isLocationComponentActivated && lc.cameraMode != CameraMode.NONE) {
+                lc.paddingWhileTracking(p, 0)
+            } else {
+                map.setPadding(p[0].roundToInt(), p[1].roundToInt(), p[2].roundToInt(), p[3].roundToInt())
             }
-            map.setPadding(targetLeft, targetTop, 0, 0)
         }
+        androidx.compose.animation.core.animate(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = androidx.compose.animation.core.tween(durationMillis = durationMs.toInt(), easing = easing)
+        ) { f, _ ->
+            setPadding(doubleArrayOf(
+                from[0] + (targetLeft - from[0]) * f.toDouble(),
+                from[1] + (targetTop - from[1]) * f.toDouble(),
+                from[2] * (1.0 - f),
+                from[3] * (1.0 - f)
+            ))
+        }
+        setPadding(doubleArrayOf(targetLeft.toDouble(), targetTop.toDouble(), 0.0, 0.0))
     }
 
     // Layout changes (keyboard, system bars) come in bursts with changing sizes; only the settled size counts.
@@ -880,6 +937,47 @@ fun MapScreen(
                     .fillMaxWidth(0.33f)
                     .pointerInteropFilter { true }
             )
+        }
+
+        // AR view (live camera with route guidance) before maneuvers, next to the maneuver box in map area
+        // only (arPanelBounds). Shown from showDistanceM before a maneuver until it is passed, once the map
+        // has glided aside (arShown). Composed before the FULLSCREEN overlays, so the expanded left panel
+        // stays on top of it. It is already composed, invisible, while the map glides: the camera stream
+        // is running by the time the view fades in.
+        val arAlpha by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = if (arShown) 1f else 0f,
+            animationSpec = androidx.compose.animation.core.tween(AR_FADE_MS),
+            label = "arAlpha",
+        )
+        androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val bounds = arPanelBounds(maxWidth, maxHeight, speedWidth)
+            val arRoute = uiState.currentRoute
+            val arProjection = uiState.routeProjection
+            if ((arMapShifted || arAlpha > 0f) && arRoute != null && arProjection != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = bounds.left, top = OVERLAY_MARGIN)
+                        .width(bounds.width)
+                        .graphicsLayer { alpha = arAlpha },
+                ) {
+                    ArNavigationView(
+                        input = ArNavigationInput(
+                            routePoints = arRoute.points,
+                            segment = uiState.lastRoutePointIndex,
+                            projection = arProjection,
+                            speed = uiState.currentSpeed,
+                            maneuver = uiState.currentManeuverLocation,
+                            maneuverSign = uiState.currentInstructionSign,
+                            distanceToManeuver = uiState.distanceToNextInstruction,
+                            street = uiState.currentManeuverStreet,
+                        ),
+                        settings = uiState.arSettings,
+                        maneuverIcon = getManeuverIcon(uiState.currentInstructionSign),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         }
 
         // --- NEW AUTOMOTIVE LAYOUT ---
@@ -1135,9 +1233,10 @@ fun MapScreen(
             }
 
             // --- SPEED INDICATOR (Top Left) ---
+            // Same text styles as speedWidth, which keeps the AR view clear of it.
             Column(
                 modifier = Modifier
-                    .padding(top = 16.dp, start = 48.dp)
+                    .padding(top = OVERLAY_MARGIN, start = OVERLAY_SIDE_START)
                     .align(Alignment.TopStart)
             ) {
                 val speedValue = when {
@@ -1310,39 +1409,12 @@ fun MapScreen(
             }
         }
         
-        // AR view (live camera with route guidance) before maneuvers, top left next to the maneuver box.
-        // Shown from showDistanceM before a maneuver until it is passed (arShown, see arLatchFor).
-        val ar = uiState.arSettings
-        val arRoute = uiState.currentRoute
-        val arProjection = uiState.routeProjection
-        val arDistance = uiState.distanceToNextInstruction
-        if (arShown && arRoute != null && arProjection != null) {
-            ArNavigationView(
-                input = ArNavigationInput(
-                    routePoints = arRoute.points,
-                    segment = uiState.lastRoutePointIndex,
-                    projection = arProjection,
-                    speed = uiState.currentSpeed,
-                    maneuver = uiState.currentManeuverLocation,
-                    maneuverSign = uiState.currentInstructionSign,
-                    distanceToManeuver = arDistance,
-                    street = uiState.currentManeuverStreet,
-                ),
-                settings = ar,
-                maneuverIcon = getManeuverIcon(uiState.currentInstructionSign),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(16.dp)
-                    .fillMaxWidth(AR_PANEL_WIDTH_FRACTION),
-            )
-        }
-
         // Navigation Overlay (Maneuver Box Top Right)
         if (uiState.isNavigating && uiState.currentInstruction != null) {
             Surface(
                 modifier = Modifier
-                    .padding(top = 16.dp, end = 16.dp)
-                    .width(340.dp)
+                    .padding(top = OVERLAY_MARGIN, end = OVERLAY_MARGIN)
+                    .width(MANEUVER_BOX_WIDTH)
                     .align(Alignment.TopEnd),
                 shape = RoundedCornerShape(12.dp),
                 color = Color.Black.copy(alpha = 0.85f), // Darker for better contrast
@@ -2665,19 +2737,23 @@ fun MapScreen(
         updateMapPadding()
     }
 
-    // Slide map and CCP right shortly before the AR view appears (top left) and back once it is gone.
-    // Leaving FULLSCREEN is handled by the mode transition above.
+    // AR view: glide map and CCP right, then show the view the moment the glide ends. On hiding, the view
+    // goes first and the map glides back right away. Leaving FULLSCREEN is handled by the mode transition above.
     LaunchedEffect(arMapShifted) {
+        if (!arMapShifted) arMapReady = false
         val map = mapInstance
         val w = mapView.width
         val h = mapView.height
-        if (map == null || !uiState.isInitialZoomPerformed || w <= 0 || h <= 0 || overviewPaddingActive[0]) return@LaunchedEffect
-        if (uiState.navigationUiMode != NavigationUiMode.FULLSCREEN ||
-            paddingAppliedMode[0] != NavigationUiMode.FULLSCREEN) return@LaunchedEffect
-        val to = calculateNavigationSafeArea(NavigationUiMode.FULLSCREEN, w, h)
-        FileLogger.log("MapScreen: AR map shift=$arMapShifted -> padding (${to.left},${to.top})")
-        glidePaddingTo(to.left, to.top, PADDING_TRANSITION_MS)
-        updateMapPadding()
+        if (map != null && uiState.isInitialZoomPerformed && w > 0 && h > 0 && !overviewPaddingActive[0] &&
+            uiState.navigationUiMode == NavigationUiMode.FULLSCREEN &&
+            paddingAppliedMode[0] == NavigationUiMode.FULLSCREEN
+        ) {
+            val to = calculateNavigationSafeArea(NavigationUiMode.FULLSCREEN, w, h)
+            FileLogger.log("MapScreen: AR map shift=$arMapShifted -> padding (${to.left},${to.top})")
+            glidePaddingTo(to.left, to.top, AR_MAP_GLIDE_MS.toLong(), androidx.compose.animation.core.EaseInOutCubic)
+            updateMapPadding()
+        }
+        if (arMapShifted) arMapReady = true
     }
 
     // TRIGGER: Sofortige Reaktion auf den Orientierungs-Toggle

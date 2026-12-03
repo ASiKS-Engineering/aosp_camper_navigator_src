@@ -1,7 +1,8 @@
 package com.example.campernavigator.ui.components
 
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -18,7 +19,9 @@ import com.example.campernavigator.service.HailoPreviewClient
 /**
  * Live image of the front camera from HailoVision (see [HailoPreviewClient]), in the camera's aspect ratio.
  * Shows nothing while no image is possible; [onState] reports the state, e.g. to fall back to the map.
- * Content drawn on top of this view (AR overlay) is composed above the SurfaceView.
+ *
+ * A TextureView (not a SurfaceView), so the image follows Compose alpha and clipping: the AR view
+ * fades in and out as a whole.
  */
 @Composable
 fun HailoCameraView(
@@ -46,23 +49,31 @@ fun HailoCameraView(
     AndroidView(
         modifier = modifier.aspectRatio(size.first.toFloat() / size.second),
         factory = { ctx ->
-            SurfaceView(ctx).apply {
-                holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+            TextureView(ctx).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    private var surface: Surface? = null
 
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        // The camera needs exactly the offered buffer size (set by setFixedSize below).
-                        if (width == currentSize.first && height == currentSize.second) {
-                            client.setSurface(holder.surface)
-                        }
+                    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                        // The camera needs exactly the offered buffer size, not the view size.
+                        texture.setDefaultBufferSize(currentSize.first, currentSize.second)
+                        surface = Surface(texture).also { client.setSurface(it) }
                     }
 
-                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+                        // TextureView resets the buffer size to the view size on layout changes.
+                        texture.setDefaultBufferSize(currentSize.first, currentSize.second)
+                    }
+
+                    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
                         client.setSurface(null) // returns once the camera no longer writes into it
+                        surface?.release()
+                        surface = null
+                        return true
                     }
-                })
+
+                    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                }
             }
         },
-        update = { view -> view.holder.setFixedSize(size.first, size.second) },
     )
 }
