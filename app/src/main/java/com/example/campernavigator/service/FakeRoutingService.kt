@@ -28,14 +28,14 @@ class FakeRoutingService : RoutingService {
 
     override suspend fun snapToRoad(location: LatLng): LatLng = location
 
-    override suspend fun getSpeedLimit(location: LatLng): Int? {
+    override suspend fun getSpeedLimit(location: LatLng): RoadSpeedLimit? {
         // Simuliere unterschiedliche Geschwindigkeiten basierend auf der Position
         // Wir nehmen die Longitude als "Streckenfortschritt"
         val seed = (location.longitude * 100).toInt()
         return when {
-            seed % 3 == 0 -> 30
-            seed % 5 == 0 -> 100
-            else -> 50
+            seed % 3 == 0 -> RoadSpeedLimit(30)
+            seed % 5 == 0 -> RoadSpeedLimit(100)
+            else -> RoadSpeedLimit(50, estimated = true)
         }
     }
 }

@@ -30,6 +30,26 @@ class SpeedLimitResolverTest {
     }
 
     @Test
+    fun estimatedMapLimitIsMarked() {
+        val r = SpeedLimitResolver()
+        r.onPosition(at(0.0), "Am Franzosenbach", 50, mapEstimated = true)
+        assertEquals(SpeedLimitResolver.Result(50, SpeedLimitSource.ESTIMATED), r.resolve())
+        r.onPosition(at(10.0), "Maitenbether Strasse", 30, mapEstimated = false)
+        assertEquals(SpeedLimitResolver.Result(30, SpeedLimitSource.MAP), r.resolve())
+        // no limit at all: no estimated flag left over
+        r.onPosition(at(20.0), "Feldweg", null, mapEstimated = true)
+        assertEquals(SpeedLimitResolver.Result(null, SpeedLimitSource.NONE), r.resolve())
+    }
+
+    @Test
+    fun cameraSignWinsOverEstimatedMapLimit() {
+        val r = SpeedLimitResolver()
+        r.onPosition(at(0.0), "Am Franzosenbach", 50, mapEstimated = true)
+        r.onCameraSign(30)
+        assertEquals(SpeedLimitResolver.Result(30, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
     fun cameraSignWinsOverMap() {
         val r = SpeedLimitResolver()
         r.drive(0.0, 100.0, "B2", 80)

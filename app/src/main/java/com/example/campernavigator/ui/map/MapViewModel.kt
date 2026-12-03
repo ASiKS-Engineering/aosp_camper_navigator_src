@@ -23,8 +23,10 @@ import com.example.campernavigator.model.RoutingMode
 import java.io.File
 import com.example.campernavigator.service.DownloadState
 import com.example.campernavigator.service.MapDownloadManager
+import com.example.campernavigator.service.RoadSpeedLimit
 import com.example.campernavigator.service.Route
 import com.example.campernavigator.service.RoutingService
+import com.example.campernavigator.service.SpeedLimitInfo
 import com.example.campernavigator.service.SearchResult
 import com.example.campernavigator.service.SearchService
 import com.example.campernavigator.service.SpeedLimitResolver
@@ -101,6 +103,8 @@ data class MapUiState(
     val remainingTime: Long? = null,
     val distanceToNextInstruction: Double? = null,
     val nextSpeedLimit: Int? = null,
+    /** [nextSpeedLimit] is a legal default estimated by the map builder, not a signposted limit. */
+    val isNextSpeedLimitEstimated: Boolean = false,
     val distanceToNextSpeedLimit: Double? = null,
     val favorites: List<SearchResult> = emptyList(),
     val recentDestinations: List<SearchResult> = emptyList(),
@@ -238,7 +242,7 @@ class MapViewModel(
     private val speedLimitResolver = SpeedLimitResolver()
     // Street and map limit at the current position, refreshed on a worker thread at most every second.
     @Volatile private var roadStreet: String? = null
-    @Volatile private var roadMapLimit: Int? = null
+    @Volatile private var roadMapLimit: RoadSpeedLimit? = null
     @Volatile private var roadInfoMillis = 0L
 
     private val cameraSpeedLimitReceiver = object : BroadcastReceiver() {
@@ -267,8 +271,11 @@ class MapViewModel(
     }
 
     /** Feeds the position into the speed limit logic. [routeLimit] is the limit of the route segment, if navigating. */
-    private fun applySpeedLimit(state: MapUiState, position: LatLng, routeLimit: Int?): MapUiState {
-        speedLimitResolver.onPosition(position, roadStreet, routeLimit ?: roadMapLimit)
+    private fun applySpeedLimit(state: MapUiState, position: LatLng, routeLimit: SpeedLimitInfo?): MapUiState {
+        val road = roadMapLimit
+        val limit = routeLimit?.speed ?: road?.speed
+        val estimated = if (routeLimit != null) routeLimit.estimated else road?.estimated == true
+        speedLimitResolver.onPosition(position, roadStreet, limit, estimated)
         speedLimitResolver.takeClearReason()?.let { FileLogger.log("SpeedLimit: camera value dropped ($it)") }
         return publishSpeedLimit(state)
     }
@@ -896,8 +903,10 @@ class MapViewModel(
 
         // Path 1 along the route: limit of the current segment and the next different one ahead.
         val speedLimits = route.speedLimits
-        val routeLimit = speedLimits.firstOrNull { bestSeg >= it.startPointIndex && bestSeg < it.endPointIndex }?.speed
+        val routeLimitInfo = speedLimits.firstOrNull { bestSeg >= it.startPointIndex && bestSeg < it.endPointIndex }
+        val routeLimit = routeLimitInfo?.speed
         var nextLimit: Int? = null
+        var nextLimitEstimated = false
         var distanceToNextLimit: Double? = null
         speedLimits.firstOrNull { it.startPointIndex > bestSeg && it.speed != routeLimit }?.let { upcomingLimit ->
             var d = calculateDistance(projection, b)
@@ -907,12 +916,14 @@ class MapViewModel(
             }
             if (d <= NEXT_SPEED_LIMIT_LOOKAHEAD_M) {
                 nextLimit = upcomingLimit.speed
+                nextLimitEstimated = upcomingLimit.estimated
                 distanceToNextLimit = d
             }
         }
 
-        _uiState.update { state -> applySpeedLimit(base(state), position, routeLimit).copy(
+        _uiState.update { state -> applySpeedLimit(base(state), position, routeLimitInfo).copy(
             nextSpeedLimit = nextLimit,
+            isNextSpeedLimitEstimated = nextLimitEstimated,
             distanceToNextSpeedLimit = distanceToNextLimit,
             lastRoutePointIndex = bestSeg,
             routeProjection = projection,

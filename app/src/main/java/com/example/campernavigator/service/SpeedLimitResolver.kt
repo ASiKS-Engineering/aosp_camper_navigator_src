@@ -6,11 +6,13 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-enum class SpeedLimitSource { NONE, MAP, CAMERA }
+/** MAP: signposted limit from the map; ESTIMATED: legal default the map builder filled in for an untagged road. */
+enum class SpeedLimitSource { NONE, MAP, ESTIMATED, CAMERA }
 
 /**
  * Combines the two speed limit sources:
- *  - path 1: the limit stored in the map database (GraphHopper `max_speed`)
+ *  - path 1: the limit stored in the map database (GraphHopper `max_speed`); with an estimated map pack it
+ *    may be a legal default instead of a signposted value (`max_speed_estimated`)
  *  - path 2: a speed limit sign recognised by the camera (Hailo-8, broadcast by HailoVision)
  *
  * A recognised sign always wins over the map. It stays valid until
@@ -39,11 +41,12 @@ class SpeedLimitResolver(
 
     private var street: String? = null
     private var mapLimit: Int? = null
+    private var mapEstimated = false
 
     val cameraValue: Int? get() = cameraLimit
 
-    /** Feeds the current position and what the map says about it. */
-    fun onPosition(position: LatLng, street: String?, mapLimit: Int?) {
+    /** Feeds the current position and what the map says about it ([mapEstimated]: the map limit is a legal default). */
+    fun onPosition(position: LatLng, street: String?, mapLimit: Int?, mapEstimated: Boolean = false) {
         lastPosition?.let { last ->
             val d = distanceM(last, position)
             // A jump (demo drive ended, first fix after a tunnel) is no driven distance.
@@ -52,6 +55,7 @@ class SpeedLimitResolver(
         lastPosition = position
         this.street = street
         this.mapLimit = mapLimit
+        this.mapEstimated = mapLimit != null && mapEstimated
 
         if (cameraLimit == null) return
         val driven = odometerM - cameraOdometerM
@@ -86,7 +90,7 @@ class SpeedLimitResolver(
 
     fun resolve(): Result = when {
         cameraLimit != null -> Result(cameraLimit, SpeedLimitSource.CAMERA)
-        mapLimit != null -> Result(mapLimit, SpeedLimitSource.MAP)
+        mapLimit != null -> Result(mapLimit, if (mapEstimated) SpeedLimitSource.ESTIMATED else SpeedLimitSource.MAP)
         else -> Result(null, SpeedLimitSource.NONE)
     }
 

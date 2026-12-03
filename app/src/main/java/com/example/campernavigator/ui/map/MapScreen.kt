@@ -3467,13 +3467,18 @@ private fun SpeedLimitSigns(uiState: MapUiState) {
                         color = Color.Black.copy(alpha = 0.7f),
                         modifier = Modifier.padding(bottom = 2.dp)
                     ) {
-                        Text(
-                            text = "${dist.toInt()} m",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                            fontWeight = FontWeight.Bold
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "${dist.toInt()} m",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (uiState.isNextSpeedLimitEstimated) EstimatedSpeedLimitLabel()
+                        }
                     }
                 }
 
@@ -3522,18 +3527,20 @@ private fun SpeedLimitSigns(uiState: MapUiState) {
                         }
                     }
                 } else {
-                    // Standard speed limit (white sign, red border, round)
+                    // Standard speed limit (white sign, red border, round). An estimated legal default
+                    // (no sign in the map data) is drawn muted, so it does not look like a signposted limit.
+                    val estimated = uiState.speedLimitSource == com.example.campernavigator.service.SpeedLimitSource.ESTIMATED
                     Surface(
                         modifier = Modifier.size(64.dp),
                         shape = androidx.compose.foundation.shape.CircleShape,
                         color = Color.White,
-                        border = androidx.compose.foundation.BorderStroke(6.dp, Color.Red),
+                        border = androidx.compose.foundation.BorderStroke(6.dp, if (estimated) Color.Red.copy(alpha = 0.4f) else Color.Red),
                         tonalElevation = 4.dp
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = "$displayedLimit",
-                                color = Color.Black,
+                                color = if (estimated) Color.DarkGray else Color.Black,
                                 style = MaterialTheme.typography.headlineLarge,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -3555,7 +3562,27 @@ private fun SpeedLimitSigns(uiState: MapUiState) {
                         )
                     }
                 }
+                if (uiState.speedLimitSource == com.example.campernavigator.service.SpeedLimitSource.ESTIMATED) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = Color.Black.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        EstimatedSpeedLimitLabel(Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                    }
+                }
             }
         }
     }
+}
+
+/** Marks a speed limit that the map builder estimated (legal default, no sign in the map data). */
+@Composable
+private fun EstimatedSpeedLimitLabel(modifier: Modifier = Modifier) {
+    Text(
+        text = "geschätzt",
+        color = Color.White.copy(alpha = 0.85f),
+        style = MaterialTheme.typography.labelSmall,
+        modifier = modifier
+    )
 }

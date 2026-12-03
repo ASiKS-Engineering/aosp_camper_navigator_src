@@ -16,7 +16,15 @@ data class RouteInstruction(
 data class SpeedLimitInfo(
     val speed: Int,
     val startPointIndex: Int,
-    val endPointIndex: Int
+    val endPointIndex: Int,
+    /** Legal default estimated by the map builder (no maxspeed tag in OSM), not a signposted limit. */
+    val estimated: Boolean = false
+)
+
+/** Speed limit the map stores for a road; [estimated] as in [SpeedLimitInfo]. */
+data class RoadSpeedLimit(
+    val speed: Int,
+    val estimated: Boolean = false
 )
 
 data class Route(
@@ -42,5 +50,5 @@ interface RoutingService {
 
     suspend fun snapToRoad(location: LatLng): LatLng
 
-    suspend fun getSpeedLimit(location: LatLng): Int?
+    suspend fun getSpeedLimit(location: LatLng): RoadSpeedLimit?
 }

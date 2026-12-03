@@ -41,7 +41,9 @@ class GraphHopperRoutingService(
             waypoints.forEach { addPoint(com.graphhopper.util.shapes.GHPoint(it.latitude, it.longitude)) }
             addPoint(com.graphhopper.util.shapes.GHPoint(end.latitude, end.longitude))
             setProfile(ghProfile)
-            setPathDetails(listOf("max_speed", "average_speed"))
+            // max_speed_estimated only exists in map packs built with speed limit estimation.
+            setPathDetails(listOf("max_speed", "average_speed") +
+                if (hopper.encodingManager.hasEncodedValue(MAX_SPEED_ESTIMATED)) listOf(MAX_SPEED_ESTIMATED) else emptyList())
             putHint("index.max_region_search", 1000)
             putHint("index.high_resolution", true)
             putHint("curbside", "any")
@@ -86,16 +88,13 @@ class GraphHopperRoutingService(
             )
         }
         
-        val speedLimits = bestPath.pathDetails["max_speed"]?.mapNotNull { detail ->
-            val speed = (detail.value as? Number)?.toDouble() ?: return@mapNotNull null
-            if (speed > 0 && speed < 200) {
-                SpeedLimitInfo(
-                    speed = speed.toInt(),
-                    startPointIndex = detail.first,
-                    endPointIndex = detail.last
-                )
-            } else null
-        } ?: emptyList()
+        val speedLimits = mergeSpeedLimitDetails(
+            segmentCount = points.size - 1,
+            speeds = bestPath.pathDetails["max_speed"].orEmpty()
+                .map { DetailSpan(it.first, it.last, (it.value as? Number)?.toDouble()) },
+            estimated = bestPath.pathDetails[MAX_SPEED_ESTIMATED].orEmpty()
+                .map { DetailSpan(it.first, it.last, it.value == true) },
+        )
 
         // Speed the routing model assumes per edge (road speed capped by the vehicle model); drives the demo mode.
         val segmentSpeedKmh = bestPath.pathDetails["average_speed"]?.let { details ->
@@ -158,17 +157,19 @@ class GraphHopperRoutingService(
         } catch (e: Exception) { location }
     }
 
-    override suspend fun getSpeedLimit(location: LatLng): Int? = withContext(Dispatchers.IO) {
+    override suspend fun getSpeedLimit(location: LatLng): RoadSpeedLimit? = withContext(Dispatchers.IO) {
         try {
             val snap = hopper.locationIndex.findClosest(location.latitude, location.longitude, EdgeFilter.ALL_EDGES)
             if (snap.isValid) {
                 val edge = snap.closestEdge
                 val em = hopper.encodingManager
+                val estimated = em.hasEncodedValue(MAX_SPEED_ESTIMATED) &&
+                    edge.get(em.getBooleanEncodedValue(MAX_SPEED_ESTIMATED))
                 val keys = listOf("max_speed", "max_speed_forward", "max_speed_backward")
                 for (key in keys) {
                     if (em.hasEncodedValue(key)) {
                         val speed = edge.get(em.getDecimalEncodedValue(key))
-                        if (speed > 0 && speed < 200) return@withContext speed.toInt()
+                        if (speed > 0 && speed < 200) return@withContext RoadSpeedLimit(speed.toInt(), estimated)
                     }
                 }
                 null
@@ -176,4 +177,8 @@ class GraphHopperRoutingService(
         } catch (e: Exception) { null }
     }
 
+    private companion object {
+        /** Set by the map builder's speed limit estimation (GraphHopper max_speed_calculator). */
+        const val MAX_SPEED_ESTIMATED = "max_speed_estimated"
+    }
 }
