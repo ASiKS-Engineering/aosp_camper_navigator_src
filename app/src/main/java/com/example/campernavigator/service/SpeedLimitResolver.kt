@@ -31,7 +31,22 @@ class SpeedLimitResolver(
 ) {
     data class Result(val limit: Int?, val source: SpeedLimitSource)
 
+    /** State carried over a restart of the app or the system ([snapshot] / [restore]). */
+    data class Snapshot(
+        val position: LatLng,
+        val cameraLimit: Int?,
+        /** Distance driven since the camera sign. */
+        val cameraDrivenM: Double,
+        val cameraStreet: String?,
+        val cameraMapLimit: Int?,
+        val street: String?,
+        val mapLimit: Int?,
+        val mapEstimated: Boolean,
+    )
+
     private var lastPosition: LatLng? = null
+    // Set by restore(): the first position after it must be near the saved one, else the vehicle was moved.
+    private var awaitingFirstPosition = false
     private var odometerM = 0.0
 
     private var cameraLimit: Int? = null
@@ -51,7 +66,9 @@ class SpeedLimitResolver(
             val d = distanceM(last, position)
             // A jump (demo drive ended, first fix after a tunnel) is no driven distance.
             if (d <= maxJumpM) odometerM += d
+            else if (awaitingFirstPosition) clear("moved ${d.toInt()} m while switched off")
         }
+        awaitingFirstPosition = false
         lastPosition = position
         this.street = street
         this.mapLimit = mapLimit
@@ -86,6 +103,42 @@ class SpeedLimitResolver(
     fun reset() {
         cameraLimit = null
         lastPosition = null
+    }
+
+    /**
+     * The current state for saving. Before the first position (no GPS fix yet) [fallbackPosition] is
+     * used, e.g. the last saved one; without both there is nothing to save.
+     */
+    fun snapshot(fallbackPosition: LatLng? = null): Snapshot? {
+        val position = lastPosition ?: fallbackPosition ?: return null
+        return Snapshot(
+            position = position,
+            cameraLimit = cameraLimit,
+            cameraDrivenM = if (cameraLimit != null) odometerM - cameraOdometerM else 0.0,
+            cameraStreet = cameraStreet,
+            cameraMapLimit = cameraMapLimit,
+            street = street,
+            mapLimit = mapLimit,
+            mapEstimated = mapEstimated,
+        )
+    }
+
+    /**
+     * Continues from a saved state: the limit is shown again right away, and the usual rules (street, map
+     * limit, distance) keep applying. If the first position afterwards is more than [maxJumpM] away from
+     * the saved one, the vehicle was moved meanwhile and the camera value is dropped.
+     */
+    fun restore(s: Snapshot) {
+        lastPosition = s.position
+        odometerM = 0.0
+        cameraLimit = s.cameraLimit?.takeIf { it > 0 }
+        cameraOdometerM = -s.cameraDrivenM
+        cameraStreet = s.cameraStreet
+        cameraMapLimit = s.cameraMapLimit
+        street = s.street
+        mapLimit = s.mapLimit
+        mapEstimated = s.mapLimit != null && s.mapEstimated
+        awaitingFirstPosition = true
     }
 
     fun resolve(): Result = when {

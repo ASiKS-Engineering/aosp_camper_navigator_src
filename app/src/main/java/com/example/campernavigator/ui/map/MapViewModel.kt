@@ -49,6 +49,7 @@ import com.example.campernavigator.service.VehicleManager
 import com.example.campernavigator.service.VoiceService
 import com.example.campernavigator.util.GeoUtil
 import com.example.campernavigator.util.LastPositionStore
+import com.example.campernavigator.util.SpeedLimitStore
 import com.example.campernavigator.util.LocalTileRegistry
 import com.example.campernavigator.util.MBTilesManager
 import kotlinx.coroutines.Dispatchers
@@ -235,7 +236,16 @@ class MapViewModel(
     private val shutdownReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             lastRealFix?.let { LastPositionStore.save(graphHopperEngine.context, it, sync = true) }
+            saveSpeedLimitState(sync = true)
         }
+    }
+
+    /** Saves the speed limit state next to the last position; a demo drive is not saved, like its positions. */
+    private fun saveSpeedLimitState(sync: Boolean) {
+        if (_uiState.value.isDemoMode) return
+        val ctx = graphHopperEngine.context
+        speedLimitResolver.snapshot(fallbackPosition = lastRealFix ?: LastPositionStore.load(ctx))
+            ?.let { SpeedLimitStore.save(ctx, it, sync) }
     }
 
     // Speed limit: path 1 = map database, path 2 = camera (Hailo-8). Only touched on the main thread.
@@ -392,6 +402,16 @@ class MapViewModel(
             snappedLocation = startPosition,
             isLocationDetermined = true
         ) }
+
+        // 4b. Last speed limit (camera sign / map), shown again until the position says otherwise
+        if (!forceFallbackMarienplatz) {
+            SpeedLimitStore.load(graphHopperEngine.context)?.let { saved ->
+                speedLimitResolver.restore(saved)
+                _uiState.update { publishSpeedLimit(it) }
+                FileLogger.log("SpeedLimit: restored ${speedLimitResolver.resolve()} " +
+                    "(camera ${saved.cameraLimit}, ${saved.cameraDrivenM.toInt()} m after the sign)")
+            }
+        }
         graphHopperEngine.context.applicationContext.registerReceiver(
             shutdownReceiver,
             IntentFilter(Intent.ACTION_SHUTDOWN),
@@ -643,6 +663,7 @@ class MapViewModel(
         if (isFirstFix || lastGpsUpdateMillis - lastPositionSaveMillis > 10_000L) {
             lastPositionSaveMillis = lastGpsUpdateMillis
             LastPositionStore.save(graphHopperEngine.context, rawLatLng, sync = true)
+            saveSpeedLimitState(sync = true)
         }
         
         viewModelScope.launch(Dispatchers.Default) {

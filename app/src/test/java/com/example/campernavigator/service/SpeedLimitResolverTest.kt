@@ -30,6 +30,57 @@ class SpeedLimitResolverTest {
     }
 
     @Test
+    fun cameraLimitSurvivesRestartAtTheSamePlace() {
+        val before = SpeedLimitResolver()
+        before.drive(0.0, 100.0, "B2", 80)
+        before.onCameraSign(50)
+        before.drive(100.0, 400.0, "B2", 80)
+        val saved = before.snapshot()!!
+        assertEquals(300.0, saved.cameraDrivenM, 1.0)
+
+        val after = SpeedLimitResolver()
+        after.restore(saved)
+        assertEquals(SpeedLimitResolver.Result(50, SpeedLimitSource.CAMERA), after.resolve())
+        // first fix next to the parking place: still valid, and the 2 km budget continues (300 m used)
+        after.drive(400.0, 2000.0, "B2", 80)
+        assertEquals(SpeedLimitSource.CAMERA, after.resolve().source)
+        after.drive(2000.0, 2200.0, "B2", 80)
+        assertEquals(SpeedLimitResolver.Result(80, SpeedLimitSource.MAP), after.resolve())
+    }
+
+    @Test
+    fun restoredCameraLimitIsDroppedWhenTheVehicleWasMoved() {
+        val before = SpeedLimitResolver()
+        before.drive(0.0, 100.0, "B2", 80)
+        before.onCameraSign(50)
+        val after = SpeedLimitResolver()
+        after.restore(before.snapshot()!!)
+        after.onPosition(at(5_000.0), "B2", 80) // first fix 5 km away
+        assertEquals(SpeedLimitResolver.Result(80, SpeedLimitSource.MAP), after.resolve())
+    }
+
+    @Test
+    fun restoredMapLimitKeepsItsOrigin() {
+        val before = SpeedLimitResolver()
+        before.onPosition(at(0.0), "Am Franzosenbach", 50, mapEstimated = true)
+        val after = SpeedLimitResolver()
+        after.restore(before.snapshot()!!)
+        assertEquals(SpeedLimitResolver.Result(50, SpeedLimitSource.ESTIMATED), after.resolve())
+        assertNull(SpeedLimitResolver().snapshot())
+    }
+
+    @Test
+    fun cameraSignWithoutFixIsSavedAtTheFallbackPosition() {
+        val before = SpeedLimitResolver()
+        before.onCameraSign(30) // no position yet (no GPS fix)
+        val saved = before.snapshot(fallbackPosition = at(0.0))!!
+        assertEquals(30, saved.cameraLimit)
+        val after = SpeedLimitResolver()
+        after.restore(saved)
+        assertEquals(SpeedLimitResolver.Result(30, SpeedLimitSource.CAMERA), after.resolve())
+    }
+
+    @Test
     fun estimatedMapLimitIsMarked() {
         val r = SpeedLimitResolver()
         r.onPosition(at(0.0), "Am Franzosenbach", 50, mapEstimated = true)
