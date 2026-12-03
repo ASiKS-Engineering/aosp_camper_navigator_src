@@ -19,8 +19,11 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- AR view: display stream of the front camera from HailoVision (IHailoVisionPreview). -->
+    <uses-permission android:name="com.asiks.hailovision.permission.CAMERA_PREVIEW" />
 
     <queries>
+        <package android:name="com.asiks.hailovision" />
         <intent>
             <action android:name="android.settings.LOCATION_SOURCE_SETTINGS" />
         </intent>

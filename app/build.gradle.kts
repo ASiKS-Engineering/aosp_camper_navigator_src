@@ -41,6 +41,7 @@ android {
     
     buildFeatures {
         compose = true
+        aidl = true // IHailoVisionPreview (camera stream of HailoVision for the AR view)
     }
 }
 

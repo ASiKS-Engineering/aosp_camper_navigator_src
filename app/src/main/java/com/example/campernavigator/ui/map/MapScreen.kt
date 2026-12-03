@@ -127,6 +127,10 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Domain
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.ViewInAr
+import com.example.campernavigator.ui.ar.ArNavigationInput
+import com.example.campernavigator.ui.ar.ArNavigationView
+import com.example.campernavigator.ui.ar.ArSettingsSection
 import org.maplibre.android.annotations.MarkerOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -193,6 +197,26 @@ private const val CAMERA_PADDING_GLIDE_MS = 450L
 
 // Layout changes (e.g. the keyboard appearing/disappearing) often come in bursts; only the last one counts.
 private const val LAYOUT_PADDING_DEBOUNCE_MS = 150L
+
+// AR view (top left, FULLSCREEN only): width share of the panel and how the map makes room for it.
+private const val AR_PANEL_WIDTH_FRACTION = 0.58f
+// The map starts sliding right this much earlier than the AR view appears, so the CCP is out of the way.
+private const val AR_MAP_SHIFT_LEAD_M = 30.0
+// Moving this much beyond the show distance away from the latched maneuver (reroute, wrong turn) releases it.
+private const val AR_RELEASE_MARGIN_M = 20.0
+
+/**
+ * Maneuver the AR view (or the map shift for it) is latched to, or null. It latches once the next maneuver
+ * is within [showAtM] and stays until that maneuver is passed - the route progress then switches to the
+ * next maneuver, which only latches again if it is within [showAtM] as well.
+ */
+private fun arLatchFor(latched: LatLng?, eligible: Boolean, maneuver: LatLng?, distance: Double?, showAtM: Double): LatLng? =
+    when {
+        !eligible || maneuver == null || distance == null -> null
+        latched == maneuver -> if (distance > showAtM + AR_RELEASE_MARGIN_M) null else maneuver
+        distance <= showAtM -> maneuver
+        else -> null
+    }
 
 @Composable
 fun MapScreen(
@@ -346,6 +370,28 @@ fun MapScreen(
         return leftPadding to topPadding
     }
 
+    // --- AR view and the map shift that makes room for it (FULLSCREEN only) ---
+    val arSettings = uiState.arSettings
+    val arEligible = arSettings.enabled && uiState.isNavigating && uiState.currentRoute != null &&
+        uiState.routeProjection != null && uiState.navigationUiMode == NavigationUiMode.FULLSCREEN
+    // Not States: derived from uiState during composition only.
+    val arViewLatch = remember { arrayOfNulls<LatLng>(1) }
+    val arShiftLatch = remember { arrayOfNulls<LatLng>(1) }
+    arViewLatch[0] = arLatchFor(arViewLatch[0], arEligible, uiState.currentManeuverLocation,
+        uiState.distanceToNextInstruction, arSettings.showDistanceM.toDouble())
+    arShiftLatch[0] = arLatchFor(arShiftLatch[0], arEligible, uiState.currentManeuverLocation,
+        uiState.distanceToNextInstruction, arSettings.showDistanceM + AR_MAP_SHIFT_LEAD_M)
+    val arShown = arEligible && (arSettings.alwaysShow || arViewLatch[0] != null)
+    val arMapShifted = arEligible && (arSettings.alwaysShow || arShiftLatch[0] != null)
+    // Read by the padding functions, which also run from listeners registered in an earlier composition.
+    val arMapShift = remember { booleanArrayOf(false) }
+    arMapShift[0] = arMapShifted
+
+    /** Left map padding that centers the CCP in the area right of the AR panel (panel + its 16 dp margin + gap). */
+    fun arShiftLeft(width: Int): Int =
+        (width * AR_PANEL_WIDTH_FRACTION + 24f * android.content.res.Resources.getSystem().displayMetrics.density)
+            .roundToInt()
+
 	fun calculateNavigationSafeArea(
 		mode: NavigationUiMode,
 		width: Int,
@@ -362,7 +408,7 @@ fun MapScreen(
 
 			NavigationUiMode.FULLSCREEN -> {
 				NavigationSafeArea(
-					left = 0,
+					left = if (arMapShift[0]) arShiftLeft(width) else 0,
 					top = (height * 0.33f).roundToInt()
 				)
 			}
@@ -591,9 +637,8 @@ fun MapScreen(
             }
 
             NavigationUiMode.FULLSCREEN -> {
-                val topPadding = (h * 0.33f).roundToInt()
-
-                if (applyMapPadding(map, 0, topPadding)) {
+                // safeArea.left is non-zero while the map makes room for the AR view.
+                if (applyMapPadding(map, safeArea.left, safeArea.top)) {
                     Log.d(
                         "MapScreen",
                         "updateMapPadding: FULLSCREEN on ${w}x${h}, CCP in lower third"
@@ -1265,6 +1310,33 @@ fun MapScreen(
             }
         }
         
+        // AR view (live camera with route guidance) before maneuvers, top left next to the maneuver box.
+        // Shown from showDistanceM before a maneuver until it is passed (arShown, see arLatchFor).
+        val ar = uiState.arSettings
+        val arRoute = uiState.currentRoute
+        val arProjection = uiState.routeProjection
+        val arDistance = uiState.distanceToNextInstruction
+        if (arShown && arRoute != null && arProjection != null) {
+            ArNavigationView(
+                input = ArNavigationInput(
+                    routePoints = arRoute.points,
+                    segment = uiState.lastRoutePointIndex,
+                    projection = arProjection,
+                    speed = uiState.currentSpeed,
+                    maneuver = uiState.currentManeuverLocation,
+                    maneuverSign = uiState.currentInstructionSign,
+                    distanceToManeuver = arDistance,
+                    street = uiState.currentManeuverStreet,
+                ),
+                settings = ar,
+                maneuverIcon = getManeuverIcon(uiState.currentInstructionSign),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(16.dp)
+                    .fillMaxWidth(AR_PANEL_WIDTH_FRACTION),
+            )
+        }
+
         // Navigation Overlay (Maneuver Box Top Right)
         if (uiState.isNavigating && uiState.currentInstruction != null) {
             Surface(
@@ -1931,6 +2003,13 @@ fun MapScreen(
                             Spacer(Modifier.height(24.dp))
                         }
 
+                        item {
+                            MenuSection(title = "AR-Navigation", icon = Icons.Default.ViewInAr) {
+                                ArSettingsSection(uiState.arSettings) { viewModel.updateArSettings(it) }
+                            }
+                            Spacer(Modifier.height(24.dp))
+                        }
+
                         if (uiState.availableCameras.isNotEmpty()) {
                             item {
                                 MenuSection(title = "Kamerasystem", icon = Icons.Default.Videocam) {
@@ -2583,6 +2662,21 @@ fun MapScreen(
 
         // Erst jetzt gilt der neue Modus als angewendet (bei Abbruch durch einen neuen Wechsel bleibt der Guard aktiv).
         paddingAppliedMode[0] = uiState.navigationUiMode
+        updateMapPadding()
+    }
+
+    // Slide map and CCP right shortly before the AR view appears (top left) and back once it is gone.
+    // Leaving FULLSCREEN is handled by the mode transition above.
+    LaunchedEffect(arMapShifted) {
+        val map = mapInstance
+        val w = mapView.width
+        val h = mapView.height
+        if (map == null || !uiState.isInitialZoomPerformed || w <= 0 || h <= 0 || overviewPaddingActive[0]) return@LaunchedEffect
+        if (uiState.navigationUiMode != NavigationUiMode.FULLSCREEN ||
+            paddingAppliedMode[0] != NavigationUiMode.FULLSCREEN) return@LaunchedEffect
+        val to = calculateNavigationSafeArea(NavigationUiMode.FULLSCREEN, w, h)
+        FileLogger.log("MapScreen: AR map shift=$arMapShifted -> padding (${to.left},${to.top})")
+        glidePaddingTo(to.left, to.top, PADDING_TRANSITION_MS)
         updateMapPadding()
     }
 

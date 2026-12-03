@@ -3,6 +3,7 @@ package com.example.campernavigator.ui.map
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.hardware.camera2.CameraManager
+import com.example.campernavigator.ui.ar.ArSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -143,6 +144,8 @@ data class MapUiState(
     val tilesRegionId: String? = null,
     val isTransitioningFromDemo: Boolean = false,
     val currentManeuverStreet: String? = null,
+    /** Location of the next maneuver (currentInstruction). */
+    val currentManeuverLocation: LatLng? = null,
     val currentRoundaboutExit: Int? = null,
     val upcomingInstructionSign: Int? = null,
     val upcomingManeuverStreet: String? = null,
@@ -154,7 +157,8 @@ data class MapUiState(
     val vehicleImportState: DownloadState = DownloadState.Idle,
 	val navigationUiMode: NavigationUiMode = NavigationUiMode.HOME,
     val isCameraTracking: Boolean = true,
-    val demoSpeedFactor: Int = 1
+    val demoSpeedFactor: Int = 1,
+    val arSettings: ArSettings = ArSettings()
 )
 
 enum class MapMode { DAY, NIGHT, AUTO }
@@ -209,6 +213,12 @@ class MapViewModel(
     private val KEY_MAP_MODE = "map_mode"
     private val KEY_ROUTING_MODE = "routing_mode"
     private val KEY_DEMO_SPEED_FACTOR = "demo_speed_factor"
+    private val KEY_AR_ENABLED = "ar_enabled"
+    private val KEY_AR_ALWAYS = "ar_always_show"
+    private val KEY_AR_HEIGHT = "ar_camera_height_m"
+    private val KEY_AR_PITCH = "ar_pitch_deg"
+    private val KEY_AR_HFOV = "ar_hfov_deg"
+    private val KEY_AR_YAW = "ar_yaw_deg"
     private val KEY_ACTIVE_VEHICLE = NavigatorRuntime.KEY_ACTIVE_VEHICLE
     private val KEY_ACTIVE_REGION = NavigatorRuntime.KEY_ACTIVE_REGION
 
@@ -557,7 +567,15 @@ class MapViewModel(
             isMphEnabled = prefs.getBoolean(KEY_MPH, false),
             mapMode = MapMode.valueOf(prefs.getString(KEY_MAP_MODE, MapMode.AUTO.name) ?: MapMode.AUTO.name),
             routingMode = RoutingMode.valueOf(prefs.getString(KEY_ROUTING_MODE, RoutingMode.FASTEST.name) ?: RoutingMode.FASTEST.name),
-            demoSpeedFactor = prefs.getInt(KEY_DEMO_SPEED_FACTOR, 1)
+            demoSpeedFactor = prefs.getInt(KEY_DEMO_SPEED_FACTOR, 1),
+            arSettings = ArSettings().let { d -> d.copy(
+                enabled = prefs.getBoolean(KEY_AR_ENABLED, d.enabled),
+                alwaysShow = prefs.getBoolean(KEY_AR_ALWAYS, d.alwaysShow),
+                cameraHeightM = prefs.getFloat(KEY_AR_HEIGHT, d.cameraHeightM),
+                pitchDeg = prefs.getFloat(KEY_AR_PITCH, d.pitchDeg),
+                hfovDeg = prefs.getFloat(KEY_AR_HFOV, d.hfovDeg),
+                yawDeg = prefs.getFloat(KEY_AR_YAW, d.yawDeg)
+            ) }
         ) }
 
         if (activeVehicleId != null) {
@@ -572,6 +590,7 @@ class MapViewModel(
                 is Boolean -> putBoolean(key, value)
                 is String -> putString(key, value)
                 is Int -> putInt(key, value)
+                is Float -> putFloat(key, value)
             }
             apply()
         }
@@ -714,6 +733,7 @@ class MapViewModel(
             currentRoute = null,
             currentInstruction = null,
             currentInstructionSign = null,
+            currentManeuverLocation = null,
             currentStreetName = null,
             distanceToNextInstruction = null,
             nextSpeedLimit = null,
@@ -903,6 +923,7 @@ class MapViewModel(
             currentInstructionSign = next?.sign,
             currentStreetName = next?.streetName,
             currentManeuverStreet = next?.streetName,
+            currentManeuverLocation = next?.location,
             currentRoundaboutExit = next?.roundaboutExit,
             distanceToNextInstruction = next?.let { calculateDistance(position, it.location) },
             upcomingInstruction = following?.text,
@@ -938,7 +959,13 @@ class MapViewModel(
     fun search(query: String) {
         searchJob?.cancel()
         if (query.length < 3) { _uiState.update { it.copy(searchResults = emptyList()) }; return }
-        searchJob = viewModelScope.launch { delay(500); val results = searchRepository.search(query); _uiState.update { it.copy(searchResults = results) } }
+        searchJob = viewModelScope.launch {
+            delay(500)
+            // Bias towards the current position so that nearby places come first.
+            val bias = _uiState.value.snappedLocation ?: _uiState.value.rawLocation
+            val results = searchRepository.search(query, bias)
+            _uiState.update { it.copy(searchResults = results) }
+        }
     }
 
     fun selectSearchResult(result: SearchResult) {
@@ -960,6 +987,17 @@ class MapViewModel(
     fun toggleAutoZoom() { val n = !_uiState.value.isAutoZoomEnabled; _uiState.update { it.copy(isAutoZoomEnabled = n) }; saveSetting(KEY_AUTO_ZOOM, n) }
     fun toggleSpeedUnit() { val n = !_uiState.value.isMphEnabled; _uiState.update { it.copy(isMphEnabled = n) }; saveSetting(KEY_MPH, n) }
     fun setMapMode(mode: MapMode) { _uiState.update { it.copy(mapMode = mode) }; saveSetting(KEY_MAP_MODE, mode.name) }
+    /** AR view: switch and camera calibration (settings menu). */
+    fun updateArSettings(transform: (ArSettings) -> ArSettings) {
+        val n = transform(_uiState.value.arSettings)
+        _uiState.update { it.copy(arSettings = n) }
+        saveSetting(KEY_AR_ENABLED, n.enabled)
+        saveSetting(KEY_AR_ALWAYS, n.alwaysShow)
+        saveSetting(KEY_AR_HEIGHT, n.cameraHeightM)
+        saveSetting(KEY_AR_PITCH, n.pitchDeg)
+        saveSetting(KEY_AR_HFOV, n.hfovDeg)
+        saveSetting(KEY_AR_YAW, n.yawDeg)
+    }
     fun selectCamera(id: String?) { _uiState.update { it.copy(selectedCameraId = id) } }
     fun toggleTrailer() { _uiState.update { it.copy(hasTrailer = !_uiState.value.hasTrailer) } }
 
