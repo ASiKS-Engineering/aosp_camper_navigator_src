@@ -21,6 +21,7 @@ import com.example.campernavigator.model.VehicleProfile
 import com.example.campernavigator.model.VehicleType
 import com.example.campernavigator.model.RoutingMode
 import java.io.File
+import com.example.campernavigator.service.CameraSignReport
 import com.example.campernavigator.service.DownloadState
 import com.example.campernavigator.service.MapDownloadManager
 import com.example.campernavigator.service.RoadSpeedLimit
@@ -257,11 +258,11 @@ class MapViewModel(
 
     private val cameraSpeedLimitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val speed = intent.getIntExtra("speed", -1)
-            if (speed < 0) return
-            FileLogger.log("SpeedLimit: camera sign ${if (speed == 0) "end" else speed} " +
-                "(${intent.getStringExtra("label")}, ${intent.getFloatExtra("score", 0f)})")
-            speedLimitResolver.onCameraSign(speed)
+            val report = CameraSignReport.fromIntent(intent) ?: return
+            // The position of the sign and the other signs of the place are only logged for now; the choice
+            // with map knowledge (exits) comes later.
+            FileLogger.log("SpeedLimit: camera sign ${report.describe()}")
+            speedLimitResolver.onCameraSign(report.chosen.speed)
             _uiState.update { publishSpeedLimit(it) }
         }
     }
