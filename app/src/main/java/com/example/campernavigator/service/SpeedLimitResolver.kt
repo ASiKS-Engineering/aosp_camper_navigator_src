@@ -27,7 +27,14 @@ enum class SpeedLimitSource { NONE, MAP, ESTIMATED, CAMERA }
 class SpeedLimitResolver(
     private val maxDistanceM: Double = 2000.0,
     private val graceDistanceM: Double = 150.0,
-    private val maxJumpM: Double = 500.0
+    private val maxJumpM: Double = 500.0,
+    /** A pending exit sign is dropped if the carriageway was not left within this distance. */
+    private val exitMaxDistanceM: Double = 1000.0,
+    /**
+     * The carriageway counts as left after this distance on another street: right after the split the slip road
+     * runs close beside the carriageway, so a position may snap to it while still on the motorway.
+     */
+    private val exitConfirmM: Double = 150.0,
 ) {
     data class Result(val limit: Int?, val source: SpeedLimitSource)
 
@@ -58,7 +65,14 @@ class SpeedLimitResolver(
     private var mapLimit: Int? = null
     private var mapEstimated = false
 
+    // Exit sign waiting for the vehicle to leave the carriageway (see onPendingExitSign).
+    private var pendingExit: Int? = null
+    private var pendingOdometerM = 0.0
+    private var pendingStreet: String? = null
+    private var offCarriagewaySinceM: Double? = null
+
     val cameraValue: Int? get() = cameraLimit
+    val pendingExitValue: Int? get() = pendingExit
 
     /** Feeds the current position and what the map says about it ([mapEstimated]: the map limit is a legal default). */
     fun onPosition(position: LatLng, street: String?, mapLimit: Int?, mapEstimated: Boolean = false) {
@@ -73,6 +87,8 @@ class SpeedLimitResolver(
         this.street = street
         this.mapLimit = mapLimit
         this.mapEstimated = mapLimit != null && mapEstimated
+
+        checkPendingExit()
 
         if (cameraLimit == null) return
         val driven = odometerM - cameraOdometerM
@@ -100,9 +116,58 @@ class SpeedLimitResolver(
         cameraMapLimit = mapLimit
     }
 
+    /**
+     * A sign that belongs to a motorway exit ([SignPlaceSelector]): it applies only once the vehicle has left the
+     * carriageway, i.e. has driven [exitConfirmM] on a street other than the one the sign was seen on; then it
+     * becomes the camera value for the slip road. Dropped after [exitMaxDistanceM] on the carriageway, or if the
+     * street is unknown. A later exit sign replaces it.
+     */
+    fun onPendingExitSign(speed: Int) {
+        pendingExit = speed
+        pendingOdometerM = odometerM
+        pendingStreet = street
+        offCarriagewaySinceM = null
+        if (street == null) dropPending("street unknown")
+    }
+
+    private fun checkPendingExit() {
+        val speed = pendingExit ?: return
+        if (street != pendingStreet) {
+            val since = offCarriagewaySinceM ?: odometerM.also { offCarriagewaySinceM = it }
+            if (odometerM - since >= exitConfirmM) {
+                pendingExit = null
+                event = "exit sign ${SignPlaceSelector.value(speed)} applies: $pendingStreet -> $street"
+                if (speed <= 0) {
+                    clear("end sign at the exit")
+                } else {
+                    cameraLimit = speed
+                    cameraOdometerM = odometerM
+                    cameraStreet = street
+                    cameraMapLimit = mapLimit
+                }
+                return
+            }
+        } else {
+            offCarriagewaySinceM = null
+        }
+        val driven = odometerM - pendingOdometerM
+        if (driven > exitMaxDistanceM) dropPending("still on $pendingStreet after ${driven.toInt()} m")
+    }
+
+    private fun dropPending(reason: String) {
+        pendingExit?.let { event = "exit sign ${SignPlaceSelector.value(it)} dropped ($reason)" }
+        pendingExit = null
+    }
+
+    private var event: String? = null
+
+    /** What happened to a pending exit sign since the last call (for the log), or null. */
+    fun takeEvent(): String? = event.also { event = null }
+
     fun reset() {
         cameraLimit = null
         lastPosition = null
+        pendingExit = null
     }
 
     /**

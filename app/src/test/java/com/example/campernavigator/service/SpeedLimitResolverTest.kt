@@ -2,6 +2,7 @@ package com.example.campernavigator.service
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.maplibre.android.geometry.LatLng
 
@@ -178,5 +179,50 @@ class SpeedLimitResolverTest {
         val r = SpeedLimitResolver()
         r.drive(0.0, 50.0, null, null)
         assertEquals(SpeedLimitResolver.Result(null, SpeedLimitSource.NONE), r.resolve())
+    }
+
+    @Test
+    fun exitSignAppliesOnlyAfterLeavingTheMotorway() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "A 8", 130)
+        r.onCameraSign(120)
+        r.onPendingExitSign(60)
+        r.drive(110.0, 400.0, "A 8", 130)
+        assertEquals(SpeedLimitResolver.Result(120, SpeedLimitSource.CAMERA), r.resolve())
+        assertEquals(60, r.pendingExitValue)
+        // onto the slip road (no name): after 150 m the exit sign counts
+        r.drive(410.0, 540.0, null, null)
+        assertEquals(60, r.pendingExitValue)
+        r.drive(550.0, 570.0, null, null)
+        assertNull(r.pendingExitValue)
+        assertEquals("exit sign 60 applies: A 8 -> null", r.takeEvent())
+        assertEquals(SpeedLimitResolver.Result(60, SpeedLimitSource.CAMERA), r.resolve())
+        // and stays on the slip road (the street change rule starts again from there)
+        r.drive(580.0, 900.0, null, null)
+        assertEquals(SpeedLimitResolver.Result(60, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
+    fun exitSignIsDroppedWhenStayingOnTheMotorway() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, "A 8", 130)
+        r.onCameraSign(120)
+        r.onPendingExitSign(60)
+        // a short snap to the slip road beside the carriageway does not count
+        r.drive(110.0, 200.0, null, null)
+        r.drive(210.0, 1200.0, "A 8", 130)
+        assertNull(r.pendingExitValue)
+        val event = r.takeEvent()!!
+        assertTrue(event, event.startsWith("exit sign 60 dropped (still on A 8 after 10"))
+        assertEquals(SpeedLimitResolver.Result(120, SpeedLimitSource.CAMERA), r.resolve())
+    }
+
+    @Test
+    fun exitSignWithoutKnownStreetIsDropped() {
+        val r = SpeedLimitResolver()
+        r.drive(0.0, 100.0, null, 130)
+        r.onPendingExitSign(60)
+        assertNull(r.pendingExitValue)
+        assertEquals("exit sign 60 dropped (street unknown)", r.takeEvent())
     }
 }

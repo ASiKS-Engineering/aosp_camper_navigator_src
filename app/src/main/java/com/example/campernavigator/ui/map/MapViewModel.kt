@@ -24,7 +24,9 @@ import java.io.File
 import com.example.campernavigator.service.CameraSignReport
 import com.example.campernavigator.service.DownloadState
 import com.example.campernavigator.service.MapDownloadManager
+import com.example.campernavigator.service.RoadContext
 import com.example.campernavigator.service.RoadSpeedLimit
+import com.example.campernavigator.service.SignPlaceSelector
 import com.example.campernavigator.service.Route
 import com.example.campernavigator.service.RoutingService
 import com.example.campernavigator.service.SpeedLimitInfo
@@ -254,15 +256,20 @@ class MapViewModel(
     // Street and map limit at the current position, refreshed on a worker thread at most every second.
     @Volatile private var roadStreet: String? = null
     @Volatile private var roadMapLimit: RoadSpeedLimit? = null
+    @Volatile private var roadContext: RoadContext? = null
     @Volatile private var roadInfoMillis = 0L
 
     private val cameraSpeedLimitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val report = CameraSignReport.fromIntent(intent) ?: return
-            // The position of the sign and the other signs of the place are only logged for now; the choice
-            // with map knowledge (exits) comes later.
-            FileLogger.log("SpeedLimit: camera sign ${report.describe()}")
-            speedLimitResolver.onCameraSign(report.chosen.speed)
+            val road = roadContext
+            val choice = SignPlaceSelector.choose(report, road)
+            FileLogger.log("SpeedLimit: camera sign ${report.describe()} -> " +
+                "${SignPlaceSelector.value(choice.apply)}, exit ${SignPlaceSelector.value(choice.pendingExit)} " +
+                "(${choice.reason}; road ${road?.roadClass} ${road?.ref}, exit nearby ${road?.exitNearby})")
+            choice.apply?.let { speedLimitResolver.onCameraSign(it) }
+            choice.pendingExit?.let { speedLimitResolver.onPendingExitSign(it) }
+            speedLimitResolver.takeEvent()?.let { FileLogger.log("SpeedLimit: $it") }
             _uiState.update { publishSpeedLimit(it) }
         }
     }
@@ -275,10 +282,12 @@ class MapViewModel(
         if (_uiState.value.activeRegionId == null) {
             roadStreet = null
             roadMapLimit = null
+            roadContext = null
             return
         }
         roadStreet = routingService.getStreetName(position)
         roadMapLimit = routingService.getSpeedLimit(position)
+        roadContext = routingService.getRoadContext(position)
     }
 
     /** Feeds the position into the speed limit logic. [routeLimit] is the limit of the route segment, if navigating. */
@@ -288,6 +297,7 @@ class MapViewModel(
         val estimated = if (routeLimit != null) routeLimit.estimated else road?.estimated == true
         speedLimitResolver.onPosition(position, roadStreet, limit, estimated)
         speedLimitResolver.takeClearReason()?.let { FileLogger.log("SpeedLimit: camera value dropped ($it)") }
+        speedLimitResolver.takeEvent()?.let { FileLogger.log("SpeedLimit: $it") }
         return publishSpeedLimit(state)
     }
 

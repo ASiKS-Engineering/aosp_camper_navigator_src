@@ -122,10 +122,13 @@ class GraphHopperRoutingService(
             if (snap.isValid) {
                 val edge = snap.closestEdge
                 val name = edge.name
-                var ref: String? = null
-                
+                // GraphHopper 11 keeps the road number as key value "street_ref" (motorways mostly have no name)
+                var ref: String? = try {
+                    (edge.getValue("street_ref") as? String)?.takeIf { it.isNotBlank() }
+                } catch (e: Exception) { null }
+
                 val em = hopper.encodingManager
-                try {
+                if (ref == null) try {
                     if (em.hasEncodedValue("road_ref")) {
                         ref = edge.get(em.getEncodedValue("road_ref", com.graphhopper.routing.ev.StringEncodedValue::class.java))
                     } else if (em.hasEncodedValue("ref")) {
@@ -175,6 +178,15 @@ class GraphHopperRoutingService(
                 null
             } else null
         } catch (e: Exception) { null }
+    }
+
+    override suspend fun getRoadContext(location: LatLng): RoadContext? = withContext(Dispatchers.IO) {
+        try {
+            ExitFinder.roadContext(hopper, location.latitude, location.longitude)
+        } catch (e: Exception) {
+            android.util.Log.w("RoutingService", "road context failed", e)
+            null
+        }
     }
 
     private companion object {

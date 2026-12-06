@@ -51,4 +51,7 @@ interface RoutingService {
     suspend fun snapToRoad(location: LatLng): LatLng
 
     suspend fun getSpeedLimit(location: LatLng): RoadSpeedLimit?
+
+    /** Road class and nearby motorway exits at [location], for choosing between camera signs; null if unknown. */
+    suspend fun getRoadContext(location: LatLng): RoadContext? = null
 }
