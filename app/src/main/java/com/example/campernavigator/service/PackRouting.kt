@@ -47,6 +47,13 @@ object PackRouting {
         addToPriority(Statement.If("max_weight > 0 && max_weight < $weight", Statement.Op.MULTIPLY, "0"))
     }
 
+    /**
+     * Trailer switch: adds the combination's length and weight on top of [vehicle]. Only blocks more edges,
+     * so the landmarks of the pack stay valid.
+     */
+    fun withTrailer(vehicle: CustomModel, height: Double, width: Double, totalLength: Double, totalWeight: Double): CustomModel =
+        CustomModel.merge(vehicle, dimensionModel(height, width, totalLength, totalWeight))
+
     fun createHopper(model: CustomModel): GraphHopper = object : GraphHopper() {
         override fun createWeightingFactory(): WeightingFactory = WeightingFactory { _, hints, _ ->
             PackCustomWeighting(

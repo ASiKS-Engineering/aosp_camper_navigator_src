@@ -46,7 +46,7 @@ import com.example.campernavigator.service.GraphHopperEngine
 import com.example.campernavigator.service.LocationProvider
 import com.example.campernavigator.util.ConnectionStatus
 import com.example.campernavigator.util.ConnectivityObserver
-import com.example.campernavigator.util.JsonUtil
+import com.example.campernavigator.util.VehiclePackInfo
 import com.example.campernavigator.util.FileLogger
 import com.example.campernavigator.service.VehicleManager
 import com.example.campernavigator.service.VoiceService
@@ -67,7 +67,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
-import org.json.JSONObject
 
 enum class NavigationUiMode {
     HOME,
@@ -76,7 +75,8 @@ enum class NavigationUiMode {
 
 data class MapUiState(
     val currentRoute: Route? = null,
-    val selectedVehicle: VehicleProfile = VehicleProfile("Standard Camper", VehicleType.CAMPER, 3.2, 2.3, 6.0, 3.5),
+    val selectedVehicle: VehicleProfile = VehicleProfile("Standard Camper", VehicleType.CAMPER, 3.2, 2.3, 6.0, 3.5,
+        VehiclePackInfo.DEFAULT_TRAILER_LENGTH, VehiclePackInfo.DEFAULT_TRAILER_WEIGHT),
     val isLoading: Boolean = false,
     val loadingMessage: String? = null,
     val downloadState: DownloadState = DownloadState.Idle,
@@ -228,6 +228,7 @@ class MapViewModel(
     private val KEY_AR_HFOV = "ar_hfov_deg"
     private val KEY_AR_YAW = "ar_yaw_deg"
     private val KEY_ACTIVE_VEHICLE = NavigatorRuntime.KEY_ACTIVE_VEHICLE
+    private val KEY_TRAILER = NavigatorRuntime.KEY_TRAILER
     private val KEY_ACTIVE_REGION = NavigatorRuntime.KEY_ACTIVE_REGION
 
     private var isLocationTrackingActive = false
@@ -541,7 +542,7 @@ class MapViewModel(
                                 _uiState.update { it.copy(vehicleImportState = DownloadState.Completed) }
                                 refreshInstalledVehicles()
                                 launch { delay(3000); _uiState.update { it.copy(vehicleImportState = DownloadState.Idle) } }
-                                loadVehicle(id)
+                                loadVehicle(id, adoptTrailer = true)
                             }
                         }
                     }
@@ -598,6 +599,7 @@ class MapViewModel(
         
         _uiState.update { it.copy(
             isNorthUp = prefs.getBoolean(KEY_NORTH_UP, false),
+            hasTrailer = prefs.getBoolean(KEY_TRAILER, false),
             isPowerSaveModeEnabled = prefs.getBoolean(KEY_POWER_SAVE, false),
             isAutoZoomEnabled = prefs.getBoolean(KEY_AUTO_ZOOM, true),
             showPois = prefs.getBoolean(KEY_POIS, true),
@@ -1042,7 +1044,13 @@ class MapViewModel(
         saveSetting(KEY_AR_YAW, n.yawDeg)
     }
     fun selectCamera(id: String?) { _uiState.update { it.copy(selectedCameraId = id) } }
-    fun toggleTrailer() { _uiState.update { it.copy(hasTrailer = !_uiState.value.hasTrailer) } }
+    fun toggleTrailer() { setTrailer(!_uiState.value.hasTrailer) }
+    private fun setTrailer(on: Boolean) {
+        if (on == _uiState.value.hasTrailer) return
+        _uiState.update { it.copy(hasTrailer = on) }
+        saveSetting(KEY_TRAILER, on)
+        reloadActiveRegionIfNeeded()
+    }
 
     fun validateMapFile(uri: Uri, onSuccess: () -> Unit) { onSuccess() }
     fun clearFileValidationError() { _uiState.update { it.copy(fileValidationError = null) } }
@@ -1058,39 +1066,35 @@ class MapViewModel(
         }
     }
     fun deleteVehicle(id: String) { vehicleManager.deleteVehicle(id); refreshInstalledVehicles() }
-    fun loadVehicle(id: String) {
+    /** [adoptTrailer]: after an import, take the pack's trailer setting over into the "Mit Anhänger" switch. */
+    fun loadVehicle(id: String, adoptTrailer: Boolean = false) {
         viewModelScope.launch {
             FileLogger.log("MapViewModel: Loading vehicle profile: $id")
             val internalVehicleDir = File(graphHopperEngine.context.filesDir, "vehicles/$id")
             val externalVehicleDir = File(graphHopperEngine.context.getExternalFilesDir(null), "vehicles/$id")
-            
+
             val vehicleDir = if (internalVehicleDir.exists()) internalVehicleDir else externalVehicleDir
-            val vFile = File(vehicleDir, "vehicles").listFiles { f -> f.extension == "json" }?.firstOrNull()
-            
-            if (vFile != null) {
-                try {
-                    val sanitized = JsonUtil.sanitizeJson(vFile.readText())
-                    val json = JSONObject(sanitized).optJSONObject("vehicle")
-                    if (json != null) {
-                        val profile = VehicleProfile(
-                            name = json.optString("name", id),
-                            type = VehicleType.CAMPER,
-                            height = json.optDouble("height", 3.22),
-                            width = json.optDouble("width", 2.35),
-                            length = json.optDouble("length", 7.2),
-                            weight = json.optDouble("weight", 3.5)
-                        )
-                        _uiState.update { it.copy(selectedVehicle = profile, activeVehicleId = id) }
-                        saveSetting(KEY_ACTIVE_VEHICLE, id)
-                        FileLogger.log("MapViewModel: Vehicle $id loaded successfully")
-                        reloadActiveRegionIfNeeded()
-                    }
-                } catch (e: Exception) {
-                    FileLogger.log("MapViewModel: Error parsing vehicle file: ${e.message}", "ERROR")
-                }
-            } else {
-                FileLogger.log("MapViewModel: No JSON found in vehicles/$id/vehicles/", "ERROR")
+            val info = VehiclePackInfo.read(vehicleDir)
+            if (info == null) {
+                FileLogger.log("MapViewModel: No readable JSON in vehicles/$id/vehicles/", "ERROR")
+                return@launch
             }
+            val profile = VehicleProfile(
+                name = info.name ?: id,
+                type = VehicleType.CAMPER,
+                height = info.height,
+                width = info.width,
+                length = info.length,
+                weight = info.weight,
+                trailerLength = info.trailerLength,
+                trailerWeight = info.trailerWeight
+            )
+            val trailer = if (adoptTrailer) info.trailerEnabled else _uiState.value.hasTrailer
+            _uiState.update { it.copy(selectedVehicle = profile, activeVehicleId = id, hasTrailer = trailer) }
+            saveSetting(KEY_ACTIVE_VEHICLE, id)
+            saveSetting(KEY_TRAILER, trailer)
+            FileLogger.log("MapViewModel: Vehicle $id loaded successfully (trailer=$trailer)")
+            reloadActiveRegionIfNeeded()
         }
     }
     fun setHomeAddress(result: SearchResult) { _uiState.update { it.copy(homeAddress = result) } }
@@ -1172,7 +1176,8 @@ class MapViewModel(
             routingService = graphHopperEngine.init(
                 id,
                 _uiState.value.routingMode,
-                _uiState.value.activeVehicleId
+                _uiState.value.activeVehicleId,
+                _uiState.value.hasTrailer
             )
             saveSetting(KEY_ACTIVE_REGION, id)
             _uiState.update { it.copy(activeRegionId = id, isLoading = false) }

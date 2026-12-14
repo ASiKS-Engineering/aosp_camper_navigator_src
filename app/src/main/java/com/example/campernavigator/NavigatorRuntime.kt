@@ -18,6 +18,7 @@ object NavigatorRuntime {
     const val PREFS_NAME = "navigation_state"
     const val KEY_ACTIVE_REGION = "active_region_id"
     const val KEY_ACTIVE_VEHICLE = "active_vehicle_id"
+    const val KEY_TRAILER = "trailer_enabled"
     private const val KEY_ROUTING_MODE = "routing_mode"
 
     @Volatile
@@ -120,7 +121,8 @@ object NavigatorRuntime {
         val routingMode = getSavedRoutingMode(requireContext())
         val activeVehicleId = getSavedActiveVehicleId(requireContext())
         try {
-            sharedGraphHopperEngine.init(regionId, routingMode, activeVehicleId)
+            val trailer = prefs(requireContext()).getBoolean(KEY_TRAILER, false)
+            sharedGraphHopperEngine.init(regionId, routingMode, activeVehicleId, trailer)
             FileLogger.log(
                 "NavigatorRuntime: Prewarm completed for region $regionId in mode $routingMode vehicle=$activeVehicleId ($reason)"
             )

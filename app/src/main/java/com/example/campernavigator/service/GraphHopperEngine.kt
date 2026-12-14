@@ -4,14 +4,13 @@ import android.content.Context
 import com.example.campernavigator.model.RoutingMode
 import com.example.campernavigator.model.VehicleConfigData
 import com.example.campernavigator.util.FileLogger
-import com.example.campernavigator.util.JsonUtil
+import com.example.campernavigator.util.VehiclePackInfo
 import com.graphhopper.GraphHopper
 import com.graphhopper.util.CustomModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
 
 class GraphHopperEngine(val context: Context) {
@@ -24,17 +23,24 @@ class GraphHopperEngine(val context: Context) {
     private data class EngineConfigKey(
         val regionId: String,
         val routingMode: RoutingMode,
-        val vehicleId: String?
+        val vehicleId: String?,
+        val trailer: Boolean
     )
 
-    suspend fun init(regionId: String, routingMode: RoutingMode = RoutingMode.FASTEST, vehicleId: String? = null): RoutingService = initMutex.withLock {
+    suspend fun init(
+        regionId: String,
+        routingMode: RoutingMode = RoutingMode.FASTEST,
+        vehicleId: String? = null,
+        trailer: Boolean = false
+    ): RoutingService = initMutex.withLock {
         val requestedConfig = EngineConfigKey(
             regionId = regionId,
             routingMode = routingMode,
-            vehicleId = vehicleId?.takeIf { it.isNotBlank() }
+            vehicleId = vehicleId?.takeIf { it.isNotBlank() },
+            trailer = trailer
         )
         FileLogger.log(
-            "GraphHopperEngine.init started for region $regionId mode=$routingMode vehicle=${requestedConfig.vehicleId}"
+            "GraphHopperEngine.init started for region $regionId mode=$routingMode vehicle=${requestedConfig.vehicleId} trailer=$trailer"
         )
         withContext(Dispatchers.IO) {
             // Wir suchen an beiden Orten: Intern (Pi 5 Favorit) und Extern
@@ -80,33 +86,34 @@ class GraphHopperEngine(val context: Context) {
         val base = try { PackRouting.loadModel(baseFile) } catch (e: Exception) {
             throw Exception("Routing-Modell des Kartenpakets ist ungültig: ${e.message}")
         }
-        val vehicle = loadVehicleModel(config.vehicleId)
+        val vehicle = loadVehicleModel(config.vehicleId, config.trailer)
         return PackRouting.effectiveModel(base, vehicle, config.routingMode == RoutingMode.SHORTEST) { FileLogger.log("GraphHopperEngine: $it", "WARN") }
     }
 
-    private fun loadVehicleModel(vehicleId: String?): CustomModel {
+    private fun loadVehicleModel(vehicleId: String?, trailer: Boolean): CustomModel {
         val vehicleDir = vehicleId?.let { File(context.getExternalFilesDir(null), "vehicles/$it") }
+        val info = vehicleDir?.let { VehiclePackInfo.read(it) }
         val modelFile = vehicleDir?.let { File(it, "models/custom_model.json") }
-        if (modelFile != null && modelFile.isFile) {
+        val model = modelFile?.takeIf { it.isFile }?.let {
             try {
-                return PackRouting.loadModel(modelFile)
+                PackRouting.loadModel(it)
             } catch (e: Exception) {
-                FileLogger.log("GraphHopperEngine: vehicle model $modelFile invalid (${e.message}); falling back to vehicle dimensions", "WARN")
+                FileLogger.log("GraphHopperEngine: vehicle model $it invalid (${e.message}); falling back to vehicle dimensions", "WARN")
+                null
             }
+        } ?: if (info != null) {
+            // Vehicle pack without model: restrict by its dimensions only.
+            PackRouting.dimensionModel(info.height, info.width, info.length, info.weight)
+        } else {
+            // No vehicle at all (or unreadable): conservative camper defaults.
+            PackRouting.dimensionModel(3.2, 2.3, 6.0, 3.5)
         }
-        // Vehicle pack without model, or no vehicle at all: restrict by dimensions only.
-        var dims = VehicleConfigData(height = 3.2, width = 2.3, weight = 3.5, length = 6.0)
-        try {
-            val vFile = vehicleDir?.let { File(it, "vehicles").listFiles { f -> f.extension == "json" }?.firstOrNull() }
-            val json = vFile?.let { JSONObject(JsonUtil.sanitizeJson(it.readText())).optJSONObject("vehicle") }
-            if (json != null) dims = VehicleConfigData(
-                height = json.optDouble("height", 3.22), width = json.optDouble("width", 2.35),
-                weight = json.optDouble("weight", 4.4), length = json.optDouble("length", 11.7)
-            )
-        } catch (e: Exception) {
-            FileLogger.log("GraphHopperEngine: vehicle dimensions unreadable: ${e.message}", "WARN")
-        }
-        return PackRouting.dimensionModel(dims.height, dims.width, dims.length, dims.weight)
+        if (!trailer) return model
+        // "Mit Anhänger": the vehicle model describes the vehicle alone; add the combination's length and weight.
+        val t = info ?: VehiclePackInfo(null, 3.2, 2.3, 6.0, 3.5, true,
+            VehiclePackInfo.DEFAULT_TRAILER_LENGTH, VehiclePackInfo.DEFAULT_TRAILER_WEIGHT)
+        FileLogger.log("GraphHopperEngine: trailer on, combination ${t.length + t.trailerLength} m / ${t.weight + t.trailerWeight} t")
+        return PackRouting.withTrailer(model, t.height, t.width, t.length + t.trailerLength, t.weight + t.trailerWeight)
     }
 
     suspend fun close() = initMutex.withLock { withContext(Dispatchers.IO) { closeCurrentHopper() } }

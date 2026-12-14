@@ -2121,7 +2121,11 @@ fun MapScreen(
                             MenuSection(title = "Fahrzeug-Konfiguration", icon = Icons.Default.RvHookup) {
                                 ListItem(
                                     headlineContent = { Text("Mit Anhänger") },
-                                    supportingContent = { Text("Berücksichtigt Maße und Einschränkungen für Gespanne") },
+                                    supportingContent = {
+                                        val v = uiState.selectedVehicle
+                                        Text("Routet als Gespann: + ${String.format("%.1f", v.trailerLength)} m, " +
+                                            "+ ${String.format("%.1f", v.trailerWeight)} t (aus dem Fahrzeugpaket)")
+                                    },
                                     leadingContent = { Icon(Icons.Default.RvHookup, null) },
                                     trailingContent = {
                                         Switch(
@@ -2181,11 +2185,15 @@ fun MapScreen(
                                         Spacer(Modifier.height(12.dp))
                                         
                                         val profile = uiState.selectedVehicle
+                                        // With trailer the route uses the combination's length and weight.
+                                        val trailerOn = uiState.hasTrailer
+                                        val length = profile.length + if (trailerOn) profile.trailerLength else 0.0
+                                        val weight = profile.weight + if (trailerOn) profile.trailerWeight else 0.0
                                         val parameters = mutableListOf(
                                             "Max. Höhe" to "${String.format("%.2f", profile.height)} m",
                                             "Max. Breite" to "${String.format("%.2f", profile.width)} m",
-                                            "Gewicht" to "${String.format("%.1f", profile.weight)} t",
-                                            "Länge" to "${String.format("%.1f", profile.length)} m"
+                                            "Gewicht" to "${String.format("%.1f", weight)} t",
+                                            "Länge" to "${String.format("%.1f", length)} m"
                                         )
                                         
                                         if (uiState.hasTrailer) {
