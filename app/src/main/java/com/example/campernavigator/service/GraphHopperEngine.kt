@@ -1,93 +1,149 @@
 package com.example.campernavigator.service
 
 import android.content.Context
+import com.example.campernavigator.country.BorderOverlay
+import com.example.campernavigator.country.CountryGraph
+import com.example.campernavigator.country.CountryPack
+import com.example.campernavigator.country.CountryPackStore
+import com.example.campernavigator.country.CountryRoutingService
+import com.example.campernavigator.country.CountrySnapshot
+import com.example.campernavigator.country.CountryTiles
+import com.example.campernavigator.country.TrafficRules
 import com.example.campernavigator.model.RoutingMode
-import com.example.campernavigator.model.VehicleConfigData
 import com.example.campernavigator.util.FileLogger
 import com.example.campernavigator.util.VehiclePackInfo
-import com.graphhopper.GraphHopper
 import com.graphhopper.util.CustomModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Routing over the installed country packs (files/countries/<CC>/): one GraphHopper graph per country.
+ *
+ * The routing model (pack model + vehicle + mode) is read per request, so changing vehicle, trailer or mode does not
+ * reload any graph. Adding or removing a country rebuilds the border overlay; graphs of unchanged packs stay open.
+ */
 class GraphHopperEngine(val context: Context) {
-    private var hopper: GraphHopper? = null
-    private var routingService: RoutingService? = null
-    private var currentRegionId: String? = null
-    private var currentConfigKey: EngineConfigKey? = null
+    val store = CountryPackStore(context)
+    private val graphs = ConcurrentHashMap<String, CountryGraph>()
+    /** Effective model per country (pack model + vehicle + routing mode). */
+    private val models = ConcurrentHashMap<String, CustomModel>()
+    @Volatile private var snapshot: CountrySnapshot? = null
+    private val service = CountryRoutingService { snapshot }
+    private var currentConfig: EngineConfigKey? = null
     private val initMutex = Mutex()
 
     private data class EngineConfigKey(
-        val regionId: String,
         val routingMode: RoutingMode,
         val vehicleId: String?,
-        val trailer: Boolean
+        val trailer: Boolean,
+        val packs: List<String>,
     )
 
+    /**
+     * Loads all installed country packs (if not loaded) and applies the vehicle model. [regionId] is the map region
+     * the caller shows ([CountryPackStore.REGION_ID]); routing always uses every installed country.
+     */
     suspend fun init(
-        regionId: String,
+        regionId: String = CountryPackStore.REGION_ID,
         routingMode: RoutingMode = RoutingMode.FASTEST,
         vehicleId: String? = null,
         trailer: Boolean = false
     ): RoutingService = initMutex.withLock {
-        val requestedConfig = EngineConfigKey(
-            regionId = regionId,
-            routingMode = routingMode,
-            vehicleId = vehicleId?.takeIf { it.isNotBlank() },
-            trailer = trailer
-        )
-        FileLogger.log(
-            "GraphHopperEngine.init started for region $regionId mode=$routingMode vehicle=${requestedConfig.vehicleId} trailer=$trailer"
-        )
         withContext(Dispatchers.IO) {
-            // Wir suchen an beiden Orten: Intern (Pi 5 Favorit) und Extern
-            val internalRoot = File(context.filesDir, "routing/$regionId")
-            val externalRoot = File(context.getExternalFilesDir(null), "routing/$regionId")
+            val packs = store.installed()
+            if (packs.isEmpty()) throw Exception("Keine Länderkarten installiert. Bitte ein Länderpaket (CountryPack_…mpk) importieren.")
+            val config = EngineConfigKey(routingMode, vehicleId?.takeIf { it.isNotBlank() }, trailer, packs.map { it.packageId })
+            if (config == currentConfig && snapshot != null) return@withContext service
+            FileLogger.log("GraphHopperEngine.init ($regionId): ${packs.joinToString { it.toString() }} mode=$routingMode vehicle=${config.vehicleId} trailer=$trailer")
+            CountryTiles.setPacks(packs)
 
-            val regionDir = if (internalRoot.exists()) {
-                FileLogger.log("GraphHopperEngine: Using INTERNAL storage for $regionId")
-                internalRoot
-            } else {
-                FileLogger.log("GraphHopperEngine: Using EXTERNAL storage for $regionId")
-                externalRoot
+            val vehicle = loadVehicleModel(config.vehicleId, trailer)
+            val shortest = routingMode == RoutingMode.SHORTEST
+            val loaded = HashMap<String, CountryGraph>()
+            val failures = ArrayList<String>()
+            for (pack in packs) {
+                try {
+                    val model = effectiveModel(pack, vehicle, shortest)
+                    models[pack.code] = model
+                    loaded[pack.code] = openGraph(pack, model)
+                } catch (e: Exception) {
+                    FileLogger.log("GraphHopperEngine: ${pack.code} not usable: ${e.message}", "ERROR")
+                    failures.add("${pack.code}: ${e.message}")
+                }
             }
-
-            if (currentConfigKey == requestedConfig && routingService != null) return@withContext routingService!!
-            closeCurrentHopper()
-            val graphDir = findGraphCacheDir(regionDir) ?: throw Exception("Routing-Daten nicht gefunden.")
-            File(graphDir, "gh.lock").delete()
-
-            val model = buildEffectiveModel(graphDir, regionDir, requestedConfig)
-            val activeHopper = PackRouting.load(graphDir, model, useLandmarks = true) { FileLogger.log("GraphHopperEngine: $it") }
-            try {
-                // Fail early (and readably) if the pack's model uses something this app cannot evaluate.
-                PackCustomWeighting(activeHopper.encodingManager, model)
-            } catch (e: Exception) {
-                try { activeHopper.close() } catch (_: Exception) {}
-                throw Exception("Routing-Modell des Kartenpakets nicht nutzbar: ${e.message}")
+            // packs that were removed or replaced
+            graphs.keys.filter { it !in loaded }.forEach { code -> graphs.remove(code)?.let { closeGraph(it) } }
+            if (loaded.isEmpty()) {
+                snapshot = null
+                currentConfig = null
+                throw Exception("Keine Länderkarte nutzbar: ${failures.joinToString("; ")}")
             }
-            FileLogger.log("GraphHopperEngine: loaded, landmarks=${PackRouting.hasLandmarks(graphDir)}, profiles=${activeHopper.profiles.map { it.name }}")
-
-            hopper = activeHopper
-            currentRegionId = regionId
-            currentConfigKey = requestedConfig
-            routingService = GraphHopperRoutingService(activeHopper)
-            routingService!!
+            val overlay = BorderOverlay(loaded.values.map { it.pack })
+            snapshot = CountrySnapshot(loaded.toMap(), overlay)
+            currentConfig = config
+            FileLogger.log("GraphHopperEngine: ${loaded.keys.sorted()} ready, ${overlay.gates.size} shared border crossings" +
+                if (failures.isEmpty()) "" else ", failed: $failures")
+            service
         }
     }
 
-    // Pack model (as used for the landmarks) + vehicle restrictions + routing mode.
-    private fun buildEffectiveModel(graphDir: File, regionDir: File, config: EngineConfigKey): CustomModel {
-        val baseFile = listOf(File(graphDir, PackRouting.MODEL_FILE), File(regionDir, PackRouting.MODEL_FILE)).firstOrNull { it.isFile }
-            ?: throw Exception("Das Kartenpaket enthält kein Routing-Modell (${PackRouting.MODEL_FILE}). Bitte mit dem aktuellen MapBuilder neu erstellen und importieren.")
-        val base = try { PackRouting.loadModel(baseFile) } catch (e: Exception) {
-            throw Exception("Routing-Modell des Kartenpakets ist ungültig: ${e.message}")
+    /** After an import or delete: re-read the installed packs on the next [init]. */
+    fun packsChanged() {
+        store.invalidate()
+        currentConfig = null
+    }
+
+    private fun openGraph(pack: CountryPack, model: CustomModel): CountryGraph {
+        graphs[pack.code]?.let { g ->
+            if (g.pack.packageId == pack.packageId && g.pack.dir == pack.dir) {
+                validate(g, model)
+                return g
+            }
+            graphs.remove(pack.code)
+            closeGraph(g)
         }
-        val vehicle = loadVehicleModel(config.vehicleId, config.trailer)
-        return PackRouting.effectiveModel(base, vehicle, config.routingMode == RoutingMode.SHORTEST) { FileLogger.log("GraphHopperEngine: $it", "WARN") }
+        val t0 = System.currentTimeMillis()
+        File(pack.graphDir, "gh.lock").delete()
+        val code = pack.code
+        val hopper = PackRouting.load(pack.graphDir, { models[code] ?: model }, useLandmarks = true) { FileLogger.log("GraphHopperEngine $code: $it") }
+        val g = CountryGraph(pack, hopper)
+        try {
+            validate(g, model)
+        } catch (e: Exception) {
+            closeGraph(g)
+            throw e
+        }
+        graphs[code] = g
+        FileLogger.log("GraphHopperEngine: $code loaded in ${System.currentTimeMillis() - t0} ms, " +
+            "landmarks=${PackRouting.hasLandmarks(pack.graphDir)}, profiles=${hopper.profiles.map { it.name }}")
+        return g
+    }
+
+    // Fail early (and readably) if the pack's model uses something this app cannot evaluate.
+    private fun validate(g: CountryGraph, model: CustomModel) {
+        try {
+            PackCustomWeighting(g.hopper.encodingManager, model)
+        } catch (e: Exception) {
+            throw Exception("Routing-Modell des Länderpakets ${g.code} nicht nutzbar: ${e.message}")
+        }
+    }
+
+    private fun closeGraph(g: CountryGraph) {
+        try { g.hopper.close() } catch (_: Exception) {}
+    }
+
+    // Pack model (as used for the landmarks) + vehicle restrictions + routing mode.
+    private fun effectiveModel(pack: CountryPack, vehicle: CustomModel, shortest: Boolean): CustomModel {
+        val baseFile = pack.modelFile.takeIf { it.isFile }
+            ?: throw Exception("Das Länderpaket enthält kein Routing-Modell (config/${PackRouting.MODEL_FILE}).")
+        val base = try { PackRouting.loadModel(baseFile) } catch (e: Exception) {
+            throw Exception("Routing-Modell des Länderpakets ist ungültig: ${e.message}")
+        }
+        return PackRouting.effectiveModel(base, vehicle, shortest) { FileLogger.log("GraphHopperEngine ${pack.code}: $it", "WARN") }
     }
 
     private fun loadVehicleModel(vehicleId: String?, trailer: Boolean): CustomModel {
@@ -116,22 +172,39 @@ class GraphHopperEngine(val context: Context) {
         return PackRouting.withTrailer(model, t.height, t.width, t.length + t.trailerLength, t.weight + t.trailerWeight)
     }
 
-    suspend fun close() = initMutex.withLock { withContext(Dispatchers.IO) { closeCurrentHopper() } }
-    private fun closeCurrentHopper() { try { hopper?.close() } catch (e: Exception) { }; hopper = null; routingService = null; currentRegionId = null; currentConfigKey = null }
-    private fun findGraphCacheDir(dir: File): File? {
-        if (!dir.exists()) return null
-        if (File(dir, "nodes").exists() && File(dir, "edges").exists()) return dir
-        dir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.forEach { sub -> findGraphCacheDir(sub)?.let { return it } }
-        return null
+    /** Closes all graphs (before deleting a pack: its files are memory-mapped). */
+    suspend fun close() = initMutex.withLock {
+        withContext(Dispatchers.IO) {
+            service.close()
+            snapshot = null
+            currentConfig = null
+            graphs.values.forEach { closeGraph(it) }
+            graphs.clear()
+        }
     }
-    fun getSupportedEncodedValues(): List<String> = try { hopper?.encodingManager?.encodedValues?.map { it.name } ?: emptyList() } catch (e: Exception) { emptyList() }
-    fun getRoutingService(): RoutingService? = routingService
+
+    fun getSupportedEncodedValues(): List<String> = try {
+        graphs.values.firstOrNull()?.hopper?.encodingManager?.encodedValues?.map { it.name } ?: emptyList()
+    } catch (e: Exception) { emptyList() }
+
+    fun getRoutingService(): RoutingService? = if (snapshot != null) service else null
+
+    /** Traffic rules of an installed country, null if it has none. */
+    fun rulesFor(code: String): TrafficRules? = store.get(code)?.rules
+
+    /** Name of an installed country, else the code. */
+    fun countryName(code: String): String = store.get(code)?.let { it.rules?.name ?: it.name } ?: code
+
+    /** Country code at a position (country area of an installed pack). */
+    fun countryAt(location: org.maplibre.android.geometry.LatLng): String? = service.countryAt(location)
+
+    /** Union of the installed countries' map bounds. */
     fun getActiveRegionBounds(): org.maplibre.android.geometry.LatLngBounds? {
-        val h = hopper ?: return null
-        return try {
-            val b = h.baseGraph.bounds
-            org.maplibre.android.geometry.LatLngBounds.Builder().include(org.maplibre.android.geometry.LatLng(b.minLat, b.minLon)).include(org.maplibre.android.geometry.LatLng(b.maxLat, b.maxLon)).build()
-        } catch (e: Exception) { null }
+        val packs = snapshot?.graphs?.values?.map { it.pack } ?: return null
+        if (packs.isEmpty()) return null
+        return org.maplibre.android.geometry.LatLngBounds.Builder()
+            .include(org.maplibre.android.geometry.LatLng(packs.minOf { it.bounds.minLat }, packs.minOf { it.bounds.minLon }))
+            .include(org.maplibre.android.geometry.LatLng(packs.maxOf { it.bounds.maxLat }, packs.maxOf { it.bounds.maxLon }))
+            .build()
     }
-    fun getRegionBounds(regionId: String): org.maplibre.android.geometry.LatLngBounds? = if (currentRegionId == regionId) getActiveRegionBounds() else null
 }

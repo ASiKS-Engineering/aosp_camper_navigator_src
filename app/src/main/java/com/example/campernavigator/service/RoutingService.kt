@@ -1,6 +1,8 @@
 package com.example.campernavigator.service
 
 import com.example.campernavigator.model.VehicleProfile
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import org.maplibre.android.geometry.LatLng
 
 data class RouteInstruction(
@@ -34,10 +36,27 @@ data class Route(
     val instructions: List<RouteInstruction> = emptyList(),
     val speedLimits: List<SpeedLimitInfo> = emptyList(),
     /** Modelled travel speed in km/h for each segment points[i] -> points[i + 1] (includes the vehicle's speed limit). */
-    val segmentSpeedKmh: FloatArray? = null
+    val segmentSpeedKmh: FloatArray? = null,
+    /** Where the route enters another country (routing across country packs). */
+    val borderCrossings: List<BorderCrossing> = emptyList()
+)
+
+/** The route enters country [to] at points[pointIndex]; [from] is the country before (null if unknown). */
+data class BorderCrossing(val pointIndex: Int, val from: String?, val to: String)
+
+/** A better route for the one returned earlier ([previous]), found by a search that went on in the background. */
+class RouteUpdate(
+    val previous: Route,
+    val route: Route,
+    val savedMs: Long,
+    /** Border crossings of the new route, for the message. */
+    val via: String
 )
 
 interface RoutingService {
+    /** Better routes found after [calculateRoute] returned (routing across country packs). */
+    val routeUpdates: Flow<RouteUpdate> get() = emptyFlow()
+
     suspend fun calculateRoute(
         start: LatLng,
         end: LatLng,

@@ -1566,6 +1566,32 @@ fun MapScreen(
             }
         }
 
+        // Notice over the map (better route found in the background)
+        uiState.routeNotice?.let { notice ->
+            androidx.compose.ui.window.Popup(alignment = Alignment.TopCenter, onDismissRequest = { viewModel.dismissRouteNotice() }) {
+                Surface(
+                    modifier = Modifier.padding(top = 96.dp).clickable { viewModel.dismissRouteNotice() },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF1B5E20),
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp
+                ) {
+                    Text(notice, color = Color.White, style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
+                }
+            }
+        }
+
+        // Traffic rules at a border
+        uiState.borderNotice?.let { notice ->
+            androidx.compose.ui.window.Popup(alignment = Alignment.CenterEnd, onDismissRequest = { viewModel.dismissBorderNotice() }) {
+                BorderNoticeCard(notice, onDetails = { viewModel.showRulesDetail(notice.country) }, onClose = { viewModel.dismissBorderNotice() })
+            }
+        }
+        uiState.rulesDetail?.let { rules ->
+            TrafficRulesDialog(rules, viewModel.rulesVehicleClasses(), onClose = { viewModel.dismissRulesDetail() })
+        }
+
         // Error Dialog
         uiState.showErrorDialog?.let { message ->
             AlertDialog(
@@ -2142,15 +2168,15 @@ fun MapScreen(
                             MenuSection(title = "Kartenverwaltung", icon = Icons.Default.Map) {
                                 MapManagementSection(
                                     state = uiState.downloadState,
-                                    installedRegionIds = uiState.installedRegionIds,
-                                    activeRegionId = uiState.activeRegionId,
+                                    countries = uiState.installedCountries,
+                                    legacyMapBytes = uiState.legacyMapBytes,
                                     isValidating = uiState.isValidatingFile,
                                     validationError = uiState.fileValidationError,
                                     onValidateFile = { uri, onSuccess -> viewModel.validateMapFile(uri, onSuccess) },
                                     onClearValidationError = { viewModel.clearFileValidationError() },
                                     onImportLocalRegion = { name, uri -> viewModel.importRegion(name, uri) },
                                     onDeleteRegion = { viewModel.deleteRegion(it) },
-                                    onLoadRegion = { viewModel.loadRegion(it) },
+                                    onDeleteLegacy = { viewModel.deleteLegacyMapData() },
                                     onClearAll = { viewModel.clearAllRoutingData() },
                                     onCancelImport = { viewModel.cancelMapImport() }
                                 )
@@ -3068,17 +3094,108 @@ fun ScaleBar(map: org.maplibre.android.maps.MapLibreMap, modifier: Modifier = Mo
 }
 
 @Composable
+private fun BorderNoticeCard(notice: BorderNotice, onDetails: () -> Unit, onClose: () -> Unit) {
+    Surface(
+        modifier = Modifier.padding(end = 16.dp).width(440.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xF21E293B),
+        shadowElevation = 8.dp
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(notice.country, color = Color(0xFF1E293B), fontWeight = FontWeight.Bold,
+                    modifier = Modifier.background(Color.White, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(notice.headline, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
+                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Close, "Schließen", tint = Color.White)
+                }
+            }
+            notice.speed?.let { speed ->
+                Spacer(Modifier.height(8.dp))
+                Text(notice.speedLabel ?: "Tempolimits", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium)
+                Text(speed, color = Color.White, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                notice.speedNote?.let { Text(it, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            }
+            notice.notices.forEach { (title, text) ->
+                Spacer(Modifier.height(8.dp))
+                Text(title, color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                Text(text, color = Color.White, style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(notice.footer, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = onDetails) { Text("Alle Regeln", color = Color(0xFF93C5FD)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrafficRulesDialog(rules: com.example.campernavigator.country.TrafficRules, vehicle: Set<String>, onClose: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Verkehrsregeln ${rules.name}") },
+        text = {
+            LazyColumn(modifier = Modifier.fillMaxHeight(0.75f)) {
+                item {
+                    Text("Stand ${rules.dataAsOf}" + (if (rules.reviewed) "" else " – nicht geprüft, ohne Gewähr") + " · Notruf ${rules.emergencyNumber}",
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Tempolimits (km/h)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                }
+                items(rules.speedLimits) { row ->
+                    val mine = row.vehicle in vehicle
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        Text(row.label + if (mine) " (dein Fahrzeug)" else "", style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (mine) FontWeight.Bold else null)
+                        Text(row.summary(), style = MaterialTheme.typography.bodyMedium)
+                        if (row.note.isNotBlank()) Text(row.note, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                item {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Hinweise", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                }
+                items(rules.noticesFor(vehicle) + rules.notices.filter { n -> n.vehicles.isNotEmpty() && n.vehicles.none { it in vehicle } }) { n ->
+                    val mine = n.vehicles.isEmpty() || n.vehicles.any { it in vehicle }
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        Text(n.title + if (mine) "" else " (andere Fahrzeuge)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold,
+                            color = if (mine) Color.Unspecified else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                        Text(n.text, style = MaterialTheme.typography.bodySmall)
+                        if (n.uncertain.isNotBlank()) Text("Unsicher: ${n.uncertain}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                item {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Quellen", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                }
+                items(rules.sources) { src -> Text("• ${src.title}", style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = { Button(onClick = onClose) { Text("Schließen") } }
+    )
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1L shl 30 -> String.format(java.util.Locale.GERMAN, "%.1f GB", bytes / (1L shl 30).toDouble())
+    bytes >= 1L shl 20 -> String.format(java.util.Locale.GERMAN, "%.0f MB", bytes / (1L shl 20).toDouble())
+    else -> String.format(java.util.Locale.GERMAN, "%.0f KB", bytes / 1024.0)
+}
+
+@Composable
 fun MapManagementSection(
     state: DownloadState,
-    installedRegionIds: Set<String>,
-    activeRegionId: String?,
+    countries: List<CountryInfo>,
+    legacyMapBytes: Long,
     isValidating: Boolean,
     validationError: String?,
     onValidateFile: (android.net.Uri, () -> Unit) -> Unit,
     onClearValidationError: () -> Unit,
     onImportLocalRegion: (String, android.net.Uri) -> Unit,
     onDeleteRegion: (String) -> Unit,
-    onLoadRegion: (String) -> Unit,
+    onDeleteLegacy: () -> Unit,
     onClearAll: () -> Unit,
     onCancelImport: () -> Unit,
     modifier: Modifier = Modifier
@@ -3111,8 +3228,16 @@ fun MapManagementSection(
     )
 
     Column(modifier = modifier) {
-        if (activeRegionId != null) {
-            Text("Aktiv: $activeRegionId", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
+        if (countries.isNotEmpty()) {
+            Text("Länder: ${countries.joinToString(", ") { it.code }}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
+        } else {
+            Text("Keine Länderkarte installiert – Länderpaket (CountryPack_…mpk) importieren.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 4.dp))
+        }
+        if (legacyMapBytes > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Alte Kartendaten (nicht mehr nutzbar): ${formatBytes(legacyMapBytes)}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = onDeleteLegacy) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+            }
         }
 
         if (isValidating) {
@@ -3156,7 +3281,7 @@ fun MapManagementSection(
 
         Row(modifier = Modifier.fillMaxWidth()) {
             Button(onClick = { showManageDialog = true }, modifier = Modifier.weight(1f)) {
-                Text("Karten wählen (${installedRegionIds.size})")
+                Text("Länder (${countries.size})")
             }
             Spacer(Modifier.width(8.dp))
             IconButton(
@@ -3197,26 +3322,40 @@ fun MapManagementSection(
         androidx.compose.ui.window.Dialog(onDismissRequest = { showManageDialog = false }) {
             Surface(modifier = Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.7f), shape = MaterialTheme.shapes.extraLarge, tonalElevation = 8.dp) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Installierte Karten", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 16.dp))
+                    Text("Installierte Länder", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 4.dp))
+                    Text("Alle Länder sind gleichzeitig aktiv; Routen über Grenzen werden aus den Ländern zusammengesetzt.",
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
+                    var confirmDelete by remember { mutableStateOf<CountryInfo?>(null) }
                     LazyColumn(modifier = Modifier.weight(1f)) {
-                        items(installedRegionIds.toList()) { regionId ->
+                        items(countries) { country ->
                             ListItem(
-                                headlineContent = { Text(regionId, fontWeight = if (regionId == activeRegionId) androidx.compose.ui.text.font.FontWeight.Bold else null) },
+                                headlineContent = { Text("${country.name} (${country.code})", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) },
+                                supportingContent = {
+                                    Text("Stand ${country.version} · ${formatBytes(country.sizeBytes)}" +
+                                        (country.rulesDataAsOf?.let { " · Verkehrsregeln $it" } ?: " · ohne Verkehrsregeln"))
+                                },
                                 trailingContent = {
-                                    Row {
-                                        if (regionId != activeRegionId) {
-                                            IconButton(onClick = { onLoadRegion(regionId); showManageDialog = false }) {
-                                                Icon(Icons.Default.PlayArrow, "Laden", tint = MaterialTheme.colorScheme.primary)
-                                            }
-                                        }
-                                        IconButton(onClick = { onDeleteRegion(regionId) }) {
-                                            Icon(Icons.Default.Delete, "Löschen", tint = Color.Red)
-                                        }
+                                    IconButton(onClick = { confirmDelete = country }) {
+                                        Icon(Icons.Default.Delete, "Löschen", tint = Color.Red)
                                     }
                                 }
                             )
                             HorizontalDivider()
                         }
+                    }
+                    confirmDelete?.let { country ->
+                        AlertDialog(
+                            onDismissRequest = { confirmDelete = null },
+                            title = { Text("${country.name} löschen?") },
+                            text = { Text("Karte und Routing-Daten von ${country.name} werden gelöscht (${formatBytes(country.sizeBytes)}). Routen in dieses Land sind danach nicht mehr möglich.") },
+                            confirmButton = {
+                                Button(
+                                    onClick = { onDeleteRegion(country.code); confirmDelete = null },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                ) { Text("Löschen") }
+                            },
+                            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Abbrechen") } }
+                        )
                     }
                     Button(onClick = { showManageDialog = false }, modifier = Modifier.align(Alignment.End)) { Text("Schließen") }
                 }

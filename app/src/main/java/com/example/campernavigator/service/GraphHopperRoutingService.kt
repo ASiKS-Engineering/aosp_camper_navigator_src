@@ -23,35 +23,8 @@ class GraphHopperRoutingService(
         waypoints: List<LatLng>
     ): Route? = withContext(Dispatchers.IO) {
         android.util.Log.d("RoutingService", "Berechne Camper-Route (GH 11.0): H=${profile.height}m, W=${profile.weight}t, Anhänger=$hasTrailer, Waypoints=${waypoints.size}")
-        
-        val loadedProfiles = hopper.profiles.map { it.name }
-        
-        val requestedProfile = if (hasTrailer) "camper_trailer" else "camper"
-        val ghProfile = when {
-            loadedProfiles.contains(requestedProfile) -> requestedProfile
-            loadedProfiles.contains("camper") -> "camper"
-            loadedProfiles.isNotEmpty() -> loadedProfiles.first()
-            else -> requestedProfile 
-        }
-        
-        android.util.Log.d("RoutingService", "Nutze geladenes GraphHopper-Profil: $ghProfile")
-        
-        val request = GHRequest().apply {
-            addPoint(com.graphhopper.util.shapes.GHPoint(start.latitude, start.longitude))
-            waypoints.forEach { addPoint(com.graphhopper.util.shapes.GHPoint(it.latitude, it.longitude)) }
-            addPoint(com.graphhopper.util.shapes.GHPoint(end.latitude, end.longitude))
-            setProfile(ghProfile)
-            // max_speed_estimated only exists in map packs built with speed limit estimation.
-            setPathDetails(listOf("max_speed", "average_speed") +
-                if (hopper.encodingManager.hasEncodedValue(MAX_SPEED_ESTIMATED)) listOf(MAX_SPEED_ESTIMATED) else emptyList())
-            putHint("index.max_region_search", 1000)
-            putHint("index.high_resolution", true)
-            putHint("curbside", "any")
-        }
-        
-        request.putHint("ch.disable", true)
-        request.algorithm = "astarbi"
-        
+        val request = newRequest(hopper, listOf(start) + waypoints + listOf(end), hasTrailer, full = true)
+
         val response = try {
             hopper.route(request)
         } catch (e: Exception) {
@@ -64,56 +37,7 @@ class GraphHopperRoutingService(
             android.util.Log.e("RoutingService", "Routenfehler: $allErrors")
             throw Exception(allErrors)
         }
-        
-        val bestPath = response.best
-        val points = mutableListOf<LatLng>()
-        val pointList = bestPath.points
-        for (i in 0 until pointList.size()) {
-            points.add(LatLng(pointList.getLat(i), pointList.getLon(i)))
-        }
-
-        val instructions = bestPath.instructions.map {
-            val roundaboutExit = if (it is RoundaboutInstruction) {
-                it.exitNumber
-            } else null
-            
-            RouteInstruction(
-                text = it.getTurnDescription(translation),
-                streetName = it.name,
-                distance = it.distance,
-                time = it.time,
-                location = LatLng(it.points.getLat(0), it.points.getLon(0)),
-                sign = it.sign,
-                roundaboutExit = roundaboutExit
-            )
-        }
-        
-        val speedLimits = mergeSpeedLimitDetails(
-            segmentCount = points.size - 1,
-            speeds = bestPath.pathDetails["max_speed"].orEmpty()
-                .map { DetailSpan(it.first, it.last, (it.value as? Number)?.toDouble()) },
-            estimated = bestPath.pathDetails[MAX_SPEED_ESTIMATED].orEmpty()
-                .map { DetailSpan(it.first, it.last, it.value == true) },
-        )
-
-        // Speed the routing model assumes per edge (road speed capped by the vehicle model); drives the demo mode.
-        val segmentSpeedKmh = bestPath.pathDetails["average_speed"]?.let { details ->
-            FloatArray((points.size - 1).coerceAtLeast(0)).also { out ->
-                for (detail in details) {
-                    val speed = (detail.value as? Number)?.toFloat() ?: continue
-                    for (i in detail.first until minOf(detail.last, out.size)) out[i] = speed
-                }
-            }
-        }
-
-        Route(
-            points = points,
-            distance = bestPath.distance,
-            time = bestPath.time,
-            instructions = instructions,
-            speedLimits = speedLimits,
-            segmentSpeedKmh = segmentSpeedKmh
-        )
+        toRoute(hopper, response.best, translation)
     }
 
     override suspend fun getStreetName(location: LatLng): String? = withContext(Dispatchers.IO) {
@@ -189,8 +113,95 @@ class GraphHopperRoutingService(
         }
     }
 
-    private companion object {
+    companion object {
         /** Set by the map builder's speed limit estimation (GraphHopper max_speed_calculator). */
         const val MAX_SPEED_ESTIMATED = "max_speed_estimated"
+
+        /** "camper_trailer" if the graph has it and a trailer is attached, else "camper" (or the graph's first profile). */
+        fun profileName(hopper: GraphHopper, hasTrailer: Boolean): String {
+            val loadedProfiles = hopper.profiles.map { it.name }
+            val requestedProfile = if (hasTrailer) "camper_trailer" else "camper"
+            return when {
+                loadedProfiles.contains(requestedProfile) -> requestedProfile
+                loadedProfiles.contains("camper") -> "camper"
+                loadedProfiles.isNotEmpty() -> loadedProfiles.first()
+                else -> requestedProfile
+            }
+        }
+
+        /**
+         * Request as the app routes. [full] = false: only weight, time and distance (no geometry, instructions or details),
+         * for evaluating candidates when routes are stitched across country packs.
+         */
+        fun newRequest(hopper: GraphHopper, points: List<LatLng>, hasTrailer: Boolean, full: Boolean): GHRequest =
+            GHRequest().apply {
+                points.forEach { addPoint(com.graphhopper.util.shapes.GHPoint(it.latitude, it.longitude)) }
+                setProfile(profileName(hopper, hasTrailer))
+                if (full) {
+                    // max_speed_estimated only exists in map packs built with speed limit estimation.
+                    setPathDetails(listOf("max_speed", "average_speed") +
+                        if (hopper.encodingManager.hasEncodedValue(MAX_SPEED_ESTIMATED)) listOf(MAX_SPEED_ESTIMATED) else emptyList())
+                } else {
+                    putHint("instructions", false)
+                    putHint("calc_points", false)
+                }
+                putHint("index.max_region_search", 1000)
+                putHint("index.high_resolution", true)
+                putHint("curbside", "any")
+                putHint("ch.disable", true)
+                algorithm = "astarbi"
+            }
+
+        fun toRoute(hopper: GraphHopper, bestPath: com.graphhopper.ResponsePath, translation: com.graphhopper.util.Translation =
+            hopper.translationMap.getWithFallBack(java.util.Locale.GERMAN)): Route {
+            val points = mutableListOf<LatLng>()
+            val pointList = bestPath.points
+            for (i in 0 until pointList.size()) {
+                points.add(LatLng(pointList.getLat(i), pointList.getLon(i)))
+            }
+
+            val instructions = bestPath.instructions.map {
+                val roundaboutExit = if (it is RoundaboutInstruction) {
+                    it.exitNumber
+                } else null
+
+                RouteInstruction(
+                    text = it.getTurnDescription(translation),
+                    streetName = it.name,
+                    distance = it.distance,
+                    time = it.time,
+                    location = LatLng(it.points.getLat(0), it.points.getLon(0)),
+                    sign = it.sign,
+                    roundaboutExit = roundaboutExit
+                )
+            }
+
+            val speedLimits = mergeSpeedLimitDetails(
+                segmentCount = points.size - 1,
+                speeds = bestPath.pathDetails["max_speed"].orEmpty()
+                    .map { DetailSpan(it.first, it.last, (it.value as? Number)?.toDouble()) },
+                estimated = bestPath.pathDetails[MAX_SPEED_ESTIMATED].orEmpty()
+                    .map { DetailSpan(it.first, it.last, it.value == true) },
+            )
+
+            // Speed the routing model assumes per edge (road speed capped by the vehicle model); drives the demo mode.
+            val segmentSpeedKmh = bestPath.pathDetails["average_speed"]?.let { details ->
+                FloatArray((points.size - 1).coerceAtLeast(0)).also { out ->
+                    for (detail in details) {
+                        val speed = (detail.value as? Number)?.toFloat() ?: continue
+                        for (i in detail.first until minOf(detail.last, out.size)) out[i] = speed
+                    }
+                }
+            }
+
+            return Route(
+                points = points,
+                distance = bestPath.distance,
+                time = bestPath.time,
+                instructions = instructions,
+                speedLimits = speedLimits,
+                segmentSpeedKmh = segmentSpeedKmh
+            )
+        }
     }
 }

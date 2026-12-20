@@ -54,11 +54,14 @@ object PackRouting {
     fun withTrailer(vehicle: CustomModel, height: Double, width: Double, totalLength: Double, totalWeight: Double): CustomModel =
         CustomModel.merge(vehicle, dimensionModel(height, width, totalLength, totalWeight))
 
-    fun createHopper(model: CustomModel): GraphHopper = object : GraphHopper() {
+    fun createHopper(model: CustomModel): GraphHopper = createHopper { model }
+
+    /** [model] is read for every request, so the vehicle model can change without reloading the graph. */
+    fun createHopper(model: () -> CustomModel): GraphHopper = object : GraphHopper() {
         override fun createWeightingFactory(): WeightingFactory = WeightingFactory { _, hints, _ ->
             PackCustomWeighting(
                 encodingManager,
-                model,
+                model(),
                 hints.getDouble("heading_penalty", PackCustomWeighting.DEFAULT_HEADING_PENALTY)
             )
         }
@@ -89,7 +92,10 @@ object PackRouting {
      * Loads the graph. A pack's stored profile hash never matches the profile created here (the model is not part
      * of the profile), so on "Profiles do not match" the stored hash is replaced and loading is retried once.
      */
-    fun load(graphDir: File, model: CustomModel, useLandmarks: Boolean, log: (String) -> Unit = {}): GraphHopper {
+    fun load(graphDir: File, model: CustomModel, useLandmarks: Boolean, log: (String) -> Unit = {}): GraphHopper =
+        load(graphDir, { model }, useLandmarks, log)
+
+    fun load(graphDir: File, model: () -> CustomModel, useLandmarks: Boolean, log: (String) -> Unit = {}): GraphHopper {
         val names = profileNames(graphDir).ifEmpty { listOf(PROFILE_NAME) }
         fun open(): GraphHopper = createHopper(model).also { it.init(createConfig(graphDir, names, useLandmarks)) }
         var hopper = open()

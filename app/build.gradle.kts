@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.campernavigator"
         minSdk = 26 // Erforderlich für GraphHopper 11.0 (Android 8.0+)
         targetSdk = 34 // Android 14 Stable
-        versionCode = 23
-        versionName = "1.3.2"
+        versionCode = 24
+        versionName = "2.0.0"
 
         multiDexEnabled = true
 
@@ -98,6 +98,8 @@ dependencies {
     ksp(libs.androidx.room.compiler)
 
     testImplementation(libs.junit)
+    // org.json of android.jar is only a stub in local unit tests (country pack manifests, borders.json)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

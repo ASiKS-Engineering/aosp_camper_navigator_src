@@ -3,6 +3,7 @@ package com.example.campernavigator
 import android.content.Context
 import com.example.campernavigator.data.AppDatabase
 import com.example.campernavigator.model.RoutingMode
+import com.example.campernavigator.country.CountryPackStore
 import com.example.campernavigator.service.GraphHopperEngine
 import com.example.campernavigator.service.MapDownloadManager
 import com.example.campernavigator.service.Open511Service
@@ -139,17 +140,12 @@ object NavigatorRuntime {
         prefs(requireContext()).edit().putString(KEY_ACTIVE_REGION, regionId).apply()
     }
 
+    /** [CountryPackStore.REGION_ID] if at least one country pack is installed, else null. */
     fun findWarmRegionId(context: Context): String? {
         initialize(context)
-
-        val preferredRegionId = prefs(requireContext()).getString(KEY_ACTIVE_REGION, null)
-        if (!preferredRegionId.isNullOrBlank() && regionExists(requireContext(), preferredRegionId)) {
-            return preferredRegionId
-        }
-
-        val installedRegions = findInstalledRegions(requireContext())
-        return installedRegions.firstOrNull { it.startsWith("MapPack_") }
-            ?: installedRegions.firstOrNull()
+        val countries = java.io.File(requireContext().filesDir, CountryPackStore.ROOT)
+            .listFiles { f -> f.isDirectory && Regex("[A-Z]{2}").matches(f.name) && java.io.File(f, "manifest.json").isFile }
+        return if (countries.isNullOrEmpty()) null else CountryPackStore.REGION_ID
     }
 
     private fun getSavedRoutingMode(context: Context): RoutingMode {
@@ -166,29 +162,6 @@ object NavigatorRuntime {
         initialize(context)
         return prefs(requireContext()).getString(KEY_ACTIVE_VEHICLE, null)
             ?.takeIf { it.isNotBlank() }
-    }
-
-    private fun regionExists(context: Context, regionId: String): Boolean {
-        return findInstalledRegions(context).contains(regionId)
-    }
-
-    private fun findInstalledRegions(context: Context): List<String> {
-        val regionIds = linkedSetOf<String>()
-        val roots = listOf(
-            context.filesDir.resolve("routing"),
-            context.getExternalFilesDir(null)?.resolve("routing")
-        )
-
-        roots.filterNotNull().forEach { root ->
-            root.listFiles { file ->
-                file.isDirectory && !file.name.startsWith(".")
-                    && !file.name.startsWith("tmp_")
-                    && !file.name.startsWith("stream_")
-                    && !file.name.startsWith("diag_")
-            }?.sortedBy { it.name }?.forEach { regionIds.add(it.name) }
-        }
-
-        return regionIds.toList()
     }
 
     private fun prefs(context: Context) =

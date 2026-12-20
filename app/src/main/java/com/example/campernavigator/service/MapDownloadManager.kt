@@ -7,6 +7,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
+import com.example.campernavigator.country.CountryPackStore
 import com.example.campernavigator.worker.MapImportWorker
 import com.example.campernavigator.util.FileLogger
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,21 +30,10 @@ class MapDownloadManager(
 
     private val workManager = WorkManager.getInstance(context)
 
-    fun getInstalledRegions(): List<String> {
-        val internalRoutingDir = File(context.filesDir, "routing")
-        val externalRoutingDir = File(context.getExternalFilesDir(null), "routing")
-        val regions = mutableSetOf<String>()
-        
-        listOf(internalRoutingDir, externalRoutingDir).forEach { root ->
-            if (root.exists()) {
-                root.listFiles { file -> 
-                    file.isDirectory && !file.name.startsWith(".") && 
-                    !file.name.contains("tmp") && !file.name.contains("diag")
-                }?.forEach { regions.add(it.name) }
-            }
-        }
-        return regions.toList()
-    }
+    /** Installed country codes (files/countries/<CC>). */
+    fun getInstalledRegions(): List<String> =
+        File(context.filesDir, CountryPackStore.ROOT).listFiles { f -> f.isDirectory && Regex("[A-Z]{2}").matches(f.name) }
+            ?.map { it.name }?.sorted() ?: emptyList()
 
     /**
      * RADIKALER RESET: Stoppt alle Importe und vernichtet alle Dateifragmente.
@@ -71,7 +61,14 @@ class MapDownloadManager(
         FileLogger.log("MapDownloadManager: Starting radical cleanup...")
         val internalRoot = File(context.filesDir, "routing")
         val externalRoot = File(context.getExternalFilesDir(null), "routing")
+        val countriesRoot = File(context.filesDir, CountryPackStore.ROOT)
         val cacheDir = context.cacheDir
+
+        // Interrupted country imports: extraction dir and a pack moved aside while being replaced
+        countriesRoot.listFiles { f -> f.name == ".import_tmp" || f.name.startsWith(".old_") }?.forEach {
+            FileLogger.log("Cleanup: Deleting ${it.name}")
+            it.deleteRecursively()
+        }
 
         // Delete everything that looks like a fragment
         listOf(internalRoot, externalRoot, cacheDir).forEach { dir ->
@@ -88,32 +85,41 @@ class MapDownloadManager(
         }
     }
 
+    /** Deletes the country pack [regionId] (country code); the engine must be reloaded afterwards. */
     fun deleteRegion(regionId: String): Boolean {
-        cancelImport() 
-        FileLogger.log("MapDownloadManager: Deleting region $regionId")
-        
-        val internalRegionDir = File(context.filesDir, "routing/$regionId")
-        val externalRegionDir = File(context.getExternalFilesDir(null), "routing/$regionId")
-        
-        var deleted = false
-        if (internalRegionDir.exists()) deleted = internalRegionDir.deleteRecursively() || deleted
-        if (externalRegionDir.exists()) deleted = externalRegionDir.deleteRecursively() || deleted
-        
+        cancelImport()
+        FileLogger.log("MapDownloadManager: Deleting country $regionId")
+        val dir = File(context.filesDir, "${CountryPackStore.ROOT}/${regionId.uppercase()}")
+        val deleted = dir.exists() && dir.deleteRecursively()
         cleanupArtifacts()
         return deleted
+    }
+
+    /** Map data of app versions before country packs (files/routing), no longer usable. */
+    fun legacyDataBytes(): Long = listOfNotNull(File(context.filesDir, "routing"), context.getExternalFilesDir(null)?.let { File(it, "routing") })
+        .filter { it.exists() }.sumOf { root -> root.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+
+    fun deleteLegacyData(): Boolean {
+        FileLogger.log("MapDownloadManager: Deleting legacy map data (files/routing)")
+        var ok = true
+        listOfNotNull(File(context.filesDir, "routing"), context.getExternalFilesDir(null)?.let { File(it, "routing") })
+            .filter { it.exists() }.forEach { ok = it.deleteRecursively() && ok }
+        return ok
     }
 
     fun clearAllRoutingData(): Boolean {
         cancelImport()
         FileLogger.log("MapDownloadManager: CLEARING ALL ROUTING DATA")
-        
+
         val internalRoot = File(context.filesDir, "routing")
         val externalRoot = File(context.getExternalFilesDir(null), "routing")
-        
+        val countriesRoot = File(context.filesDir, CountryPackStore.ROOT)
+
         var success = true
         if (internalRoot.exists()) success = internalRoot.deleteRecursively() && success
         if (externalRoot.exists()) success = externalRoot.deleteRecursively() && success
-        
+        if (countriesRoot.exists()) success = countriesRoot.deleteRecursively() && success
+
         cleanupArtifacts()
         return success
     }

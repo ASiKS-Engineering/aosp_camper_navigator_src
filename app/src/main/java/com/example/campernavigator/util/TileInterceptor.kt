@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.example.campernavigator.country.CountryPackStore
+import com.example.campernavigator.country.CountryTiles
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -72,6 +74,19 @@ class TileInterceptor(private val context: Context) : Interceptor {
                             .body(onlineData.toResponseBody("application/x-protobuf".toMediaTypeOrNull()))
                             .build()
                     }
+                }
+
+                if (regionId == CountryPackStore.REGION_ID) {
+                    // All installed countries; border tiles are merged from the neighbouring packs.
+                    val data = CountryTiles.getTile(z, x, y)
+                    return Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(if (data != null) 200 else 404)
+                        .message(if (data != null) "OK" else "Not Found")
+                        .header("Cache-Control", "no-cache")
+                        .body((data ?: ByteArray(0)).toResponseBody("application/x-protobuf".toMediaTypeOrNull()))
+                        .build()
                 }
 
                 val mbtilesPath = LocalTileRegistry.getPath(regionId)

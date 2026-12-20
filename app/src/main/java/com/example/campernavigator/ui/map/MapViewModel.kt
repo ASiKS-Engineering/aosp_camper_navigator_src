@@ -54,6 +54,9 @@ import com.example.campernavigator.util.GeoUtil
 import com.example.campernavigator.util.LastPositionStore
 import com.example.campernavigator.util.SpeedLimitStore
 import com.example.campernavigator.util.LocalTileRegistry
+import com.example.campernavigator.country.CountryPackStore
+import com.example.campernavigator.country.CountryTiles
+import com.example.campernavigator.country.TrafficRules
 import com.example.campernavigator.util.MBTilesManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,6 +76,30 @@ enum class NavigationUiMode {
     FULLSCREEN
 }
 
+/** Rules card at a border: before the crossing on the route, or when the position changes country. */
+data class BorderNotice(
+    val country: String,
+    val countryName: String,
+    /** "Grenze nach Österreich in 2,4 km" or "Willkommen in Österreich" */
+    val headline: String,
+    val speedLabel: String?,
+    val speed: String?,
+    val speedNote: String?,
+    /** title to text of the most important notices for the vehicle */
+    val notices: List<Pair<String, String>>,
+    val footer: String,
+)
+
+/** An installed country pack as the map management shows it. */
+data class CountryInfo(
+    val code: String,
+    val name: String,
+    val version: String,
+    val sizeBytes: Long,
+    val rulesDataAsOf: String?,
+    val loaded: Boolean,
+)
+
 data class MapUiState(
     val currentRoute: Route? = null,
     val selectedVehicle: VehicleProfile = VehicleProfile("Standard Camper", VehicleType.CAMPER, 3.2, 2.3, 6.0, 3.5,
@@ -81,6 +108,16 @@ data class MapUiState(
     val loadingMessage: String? = null,
     val downloadState: DownloadState = DownloadState.Idle,
     val installedRegionIds: Set<String> = emptySet(),
+    /** Installed country packs, for the map management. */
+    val installedCountries: List<CountryInfo> = emptyList(),
+    /** Bytes of map data from app versions before country packs (files/routing), 0 if none. */
+    val legacyMapBytes: Long = 0L,
+    /** Short notice over the map (e.g. a better route was found), cleared after a few seconds. */
+    val routeNotice: String? = null,
+    /** Traffic rules card at a border crossing. */
+    val borderNotice: BorderNotice? = null,
+    /** All rules of a country, shown on request ("Alle Regeln"). */
+    val rulesDetail: TrafficRules? = null,
     val searchResults: List<SearchResult> = emptyList(),
     val startPoint: LatLng? = null,
     val destinationPoint: LatLng? = null,
@@ -181,6 +218,13 @@ private const val ACTION_CAMERA_SPEED_LIMIT = "com.asiks.hailovision.action.SPEE
 private const val PERMISSION_CAMERA_SPEED_LIMIT = "com.asiks.hailovision.permission.SEND_SPEED_LIMIT"
 private const val ROAD_INFO_INTERVAL_MS = 1000L
 private const val NEXT_SPEED_LIMIT_LOOKAHEAD_M = 2000.0
+/** Distance before a border on the route at which its rules are shown and spoken. */
+private const val BORDER_ANNOUNCE_M = 3000.0
+private const val BORDER_CHECK_INTERVAL_MS = 3000L
+/** After an announcement on the route, entering that country only changes the headline. */
+private const val BORDER_ANNOUNCED_VALID_MS = 30 * 60_000L
+private const val BORDER_NOTICE_VISIBLE_MS = 60_000L
+private const val BORDER_NOTICES_SHOWN = 3
 
 data class SnapResult(val position: LatLng, val bearing: Float, val isSnapped: Boolean)
 
@@ -491,9 +535,8 @@ class MapViewModel(
                             if (id != null && !id.startsWith("tmp_") && !id.contains("stream_")) {
                                 FileLogger.log("MapViewModel: Import Success for $id")
                                 _uiState.update { it.copy(downloadState = DownloadState.Completed) }
-                                refreshInstalledRegions()
                                 launch { delay(3000); _uiState.update { it.copy(downloadState = DownloadState.Idle) } }
-                                loadRegion(id)
+                                countriesChanged()
                             } else {
                                 FileLogger.log("MapViewModel: Ignored ghost worker success signal.")
                             }
@@ -707,6 +750,7 @@ class MapViewModel(
                 } else {
                     _uiState.update { applySpeedLimit(it, snapResult.position, null) }
                 }
+                checkBorder(snapResult.position)
             }
         }
     }
@@ -844,6 +888,7 @@ class MapViewModel(
                         isLocationDetermined = true
                     ) }
                     checkNavigationInstructions(current)
+                    checkBorder(current)
                 }
                 delay(DEMO_TICK_MS)
                 offsetInSegment += speedMs * DEMO_TICK_MS / 1000.0
@@ -978,6 +1023,107 @@ class MapViewModel(
         ) }
     }
 
+    // ---- border notices (traffic rules of the country ahead / entered) ----------------------------
+
+    private var borderCountry: String? = null
+    private var borderCheckMillis = 0L
+    private var announcedCrossing: Pair<Route, Int>? = null
+    private var announcedCountry: String? = null
+    private var announcedAt = 0L
+    private var borderNoticeJob: Job? = null
+
+    private fun checkBorder(position: LatLng) {
+        if (_uiState.value.activeRegionId == null) return
+        val now = System.currentTimeMillis()
+        val state = _uiState.value
+        val route = state.currentRoute
+        // ahead on the route
+        if (state.isNavigating && route != null && route.borderCrossings.isNotEmpty()) {
+            val idx = lastRoutePointIndex
+            val points = route.points
+            val next = route.borderCrossings.firstOrNull { it.pointIndex > idx }
+            if (next != null && announcedCrossing != (route to next.pointIndex)) {
+                var d = calculateDistance(position, points[minOf(idx + 1, points.size - 1)])
+                for (i in idx + 1 until minOf(next.pointIndex, points.size - 1)) {
+                    d += calculateDistance(points[i], points[i + 1])
+                    if (d > BORDER_ANNOUNCE_M) break
+                }
+                if (d <= BORDER_ANNOUNCE_M) {
+                    announcedCrossing = route to next.pointIndex
+                    announcedCountry = next.to
+                    announcedAt = now
+                    showBorderNotice(next.to, aheadM = d)
+                }
+            }
+        }
+        // the position changes country (also without route)
+        if (now - borderCheckMillis < BORDER_CHECK_INTERVAL_MS) return
+        borderCheckMillis = now
+        val country = graphHopperEngine.countryAt(position) ?: return
+        val previous = borderCountry
+        borderCountry = country
+        if (previous == null || previous == country) return
+        if (announcedCountry == country && now - announcedAt < BORDER_ANNOUNCED_VALID_MS) {
+            // already announced before the border: only the headline changes
+            _uiState.update { s -> s.borderNotice?.takeIf { it.country == country }
+                ?.let { s.copy(borderNotice = it.copy(headline = "Willkommen in ${it.countryName}")) } ?: s }
+            return
+        }
+        showBorderNotice(country, aheadM = null)
+    }
+
+    private fun showBorderNotice(code: String, aheadM: Double?) {
+        val rules = graphHopperEngine.rulesFor(code)
+        val name = graphHopperEngine.countryName(code)
+        val vehicle = _uiState.value.selectedVehicle
+        val classes = TrafficRules.vehicleClasses(vehicle.weight, _uiState.value.hasTrailer)
+        val headline = if (aheadM != null) {
+            "Grenze nach $name in " + if (aheadM >= 1000) String.format(java.util.Locale.GERMAN, "%.1f km", aheadM / 1000) else "${(aheadM / 50).toInt() * 50} m"
+        } else "Willkommen in $name"
+        val speed = rules?.speedFor(classes)
+        val notices = rules?.borderNotices(classes).orEmpty().take(BORDER_NOTICES_SHOWN)
+        val notice = BorderNotice(
+            country = code,
+            countryName = name,
+            headline = headline,
+            speedLabel = speed?.label,
+            speed = speed?.summary(),
+            speedNote = speed?.note?.takeIf { it.isNotBlank() },
+            notices = notices.map { it.title to it.text },
+            footer = if (rules == null) "Keine Verkehrsregeln im Länderpaket." else
+                "Notruf ${rules.emergencyNumber} · Stand ${rules.dataAsOf}" + if (rules.reviewed) "" else " · ungeprüft",
+        )
+        FileLogger.log("MapViewModel: border notice ${notice.headline} (${notices.size} notices, vehicle $classes)")
+        _uiState.update { it.copy(borderNotice = notice) }
+        val spoken = buildString {
+            append(if (aheadM != null) "In Kürze Grenze nach $name." else "Willkommen in $name.")
+            speed?.motorway?.let { append(" Autobahn $it.") }
+            notices.take(2).forEach { append(" ").append(it.title).append(".") }
+        }
+        voiceService?.speak(spoken)
+        borderNoticeJob?.cancel()
+        borderNoticeJob = viewModelScope.launch {
+            delay(BORDER_NOTICE_VISIBLE_MS)
+            _uiState.update { s -> if (s.borderNotice === notice || s.borderNotice?.country == code) s.copy(borderNotice = null) else s }
+        }
+    }
+
+    fun dismissBorderNotice() {
+        borderNoticeJob?.cancel()
+        _uiState.update { it.copy(borderNotice = null) }
+    }
+
+    fun showRulesDetail(code: String) {
+        borderNoticeJob?.cancel()
+        _uiState.update { it.copy(rulesDetail = graphHopperEngine.rulesFor(code), borderNotice = null) }
+    }
+
+    fun dismissRulesDetail() { _uiState.update { it.copy(rulesDetail = null) } }
+
+    /** Vehicle classes of the rules for the current vehicle (for the rules dialog). */
+    fun rulesVehicleClasses(): Set<String> =
+        TrafficRules.vehicleClasses(_uiState.value.selectedVehicle.weight, _uiState.value.hasTrailer)
+
     /** Returns the position of the point on a-b closest to [p] as a fraction of the segment, and its distance in meters. */
     private fun projectOnSegment(p: LatLng, a: LatLng, b: LatLng): Pair<Double, Double> {
         // Local equirectangular plane around the segment; accurate enough for segments of a few hundred meters.
@@ -1055,8 +1201,38 @@ class MapViewModel(
     fun validateMapFile(uri: Uri, onSuccess: () -> Unit) { onSuccess() }
     fun clearFileValidationError() { _uiState.update { it.copy(fileValidationError = null) } }
     fun importRegion(id: String, uri: Uri) { mapDownloadManager.importRegion(id, uri) }
-    fun deleteRegion(id: String) { mapDownloadManager.deleteRegion(id); refreshInstalledRegions() }
-    fun clearAllRoutingData() { mapDownloadManager.clearAllRoutingData(); refreshInstalledRegions() }
+    fun deleteRegion(id: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { mapDownloadManager.deleteRegion(id) }
+            countriesChanged()
+        }
+    }
+    fun clearAllRoutingData() {
+        viewModelScope.launch {
+            graphHopperEngine.close()
+            withContext(Dispatchers.IO) { mapDownloadManager.clearAllRoutingData() }
+            countriesChanged()
+        }
+    }
+    fun deleteLegacyMapData() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { mapDownloadManager.deleteLegacyData() }
+            refreshInstalledRegions()
+        }
+    }
+
+    /** After a country was imported or deleted: reload the routing graphs and the map tiles. */
+    private fun countriesChanged() {
+        graphHopperEngine.packsChanged()
+        refreshInstalledRegions()
+        if (NavigatorRuntime.findWarmRegionId(graphHopperEngine.context) != null) {
+            loadRegion(CountryPackStore.REGION_ID)
+        } else {
+            CountryTiles.setPacks(emptyList())
+            viewModelScope.launch { graphHopperEngine.close() }
+            _uiState.update { it.copy(activeRegionId = null, hasLocalTiles = false, localMBTilesPath = null, tilesRegionId = null) }
+        }
+    }
     fun cancelMapImport() { mapDownloadManager.cancelImport(); refreshInstalledRegions() }
 
     fun importVehicle(name: String, uri: Uri) {
@@ -1124,51 +1300,62 @@ class MapViewModel(
 
     private fun refreshAvailableCameras() { }
     private fun refreshInstalledRegions() {
-        val rootInternal = File(graphHopperEngine.context.filesDir, "routing")
-        val rootExternal = File(graphHopperEngine.context.getExternalFilesDir(null), "routing")
-        val ids = mutableSetOf<String>()
-        
-        listOf(rootInternal, rootExternal).forEach { dir ->
-            if (dir.exists()) {
-                dir.listFiles { f -> 
-                    f.isDirectory && !f.name.startsWith(".") && 
-                    !f.name.startsWith("tmp_") && !f.name.startsWith("stream_") && !f.name.startsWith("diag_")
-                }?.forEach { ids.add(it.name) }
+        viewModelScope.launch {
+            val (countries, legacy) = withContext(Dispatchers.IO) {
+                graphHopperEngine.store.invalidate()
+                val loaded = graphHopperEngine.getRoutingService() != null
+                graphHopperEngine.store.installed().map {
+                    CountryInfo(it.code, it.name, it.version, it.sizeBytes(), it.rulesDataAsOf, loaded)
+                } to mapDownloadManager.legacyDataBytes()
             }
+            _uiState.update { it.copy(installedRegionIds = countries.map { c -> c.code }.toSet(), installedCountries = countries, legacyMapBytes = legacy) }
         }
-        _uiState.update { it.copy(installedRegionIds = ids) }
     }
     private fun refreshInstalledVehicles() { _uiState.update { it.copy(installedVehicleIds = vehicleManager.getInstalledVehicles().toSet()) } }
 
     fun loadRegion(id: String) { viewModelScope.launch { initGraphHopper(id) } }
 
+    /** Map tiles of all installed countries (served merged by the TileInterceptor under [CountryPackStore.REGION_ID]). */
     private fun registerLocalTiles(id: String) {
-        val ctx = graphHopperEngine.context
-        val dirs = listOfNotNull(
-            File(ctx.filesDir, "routing/$id"),
-            ctx.getExternalFilesDir(null)?.let { File(it, "routing/$id") }
-        )
-        dirs.forEach { dir ->
-            FileLogger.log("MapViewModel: Files in ${dir.absolutePath}: ${dir.list()?.joinToString(", ") ?: "none"}")
-        }
-
-        val mbtilesFile = dirs.firstNotNullOfOrNull { dir ->
-            dir.listFiles()?.find { it.isFile && it.name.endsWith(".mbtiles", ignoreCase = true) }
-        }
-
-        if (mbtilesFile != null) {
-            FileLogger.log("MapViewModel: Found local MBTiles at ${mbtilesFile.absolutePath} (${mbtilesFile.length() / 1024} KB)")
-            LocalTileRegistry.register(id, mbtilesFile.absolutePath)
-            _uiState.update { it.copy(hasLocalTiles = true, localMBTilesPath = mbtilesFile.absolutePath, tilesRegionId = id) }
+        CountryTiles.setPacks(graphHopperEngine.store.installed())
+        val reference = CountryTiles.referencePath()
+        if (reference != null) {
+            FileLogger.log("MapViewModel: map tiles of ${graphHopperEngine.store.installed().joinToString { it.code }}")
+            LocalTileRegistry.register(CountryPackStore.REGION_ID, reference)
+            _uiState.update { it.copy(hasLocalTiles = true, localMBTilesPath = reference, tilesRegionId = CountryPackStore.REGION_ID) }
         } else {
-            FileLogger.log("MapViewModel: WARNING - No MBTiles found for region $id.", "ERROR")
+            FileLogger.log("MapViewModel: WARNING - no country pack has map tiles ($id).", "ERROR")
             _uiState.update { it.copy(hasLocalTiles = false, localMBTilesPath = null, tilesRegionId = null) }
         }
     }
+
+    private var routeUpdatesJob: Job? = null
+
+    /** A better route found by the background search replaces the shown one, if that is still the current route. */
+    private fun observeRouteUpdates(service: RoutingService) {
+        if (routeUpdatesJob != null) return
+        routeUpdatesJob = viewModelScope.launch {
+            service.routeUpdates.collect { update ->
+                val state = _uiState.value
+                if (state.currentRoute !== update.previous) return@collect
+                val minutes = (update.savedMs / 60000).coerceAtLeast(1)
+                FileLogger.log("MapViewModel: better route found, ${update.savedMs / 1000} s faster via ${update.via}")
+                if (state.isNavigating) lastRoutePointIndex = 0
+                _uiState.update { it.copy(currentRoute = update.route, routeNotice = "Schnellere Route gefunden: $minutes min kürzer (${update.via})") }
+                launch {
+                    delay(8000)
+                    _uiState.update { if (it.routeNotice?.startsWith("Schnellere Route") == true) it.copy(routeNotice = null) else it }
+                }
+            }
+        }
+    }
+
+    fun dismissRouteNotice() { _uiState.update { it.copy(routeNotice = null) } }
+
     private suspend fun initGraphHopper(id: String) {
         if (isInitializingGraphHopper) return
         isInitializingGraphHopper = true
-        _uiState.update { it.copy(isLoading = true, loadingMessage = "Lade Karte: $id...") }
+        _uiState.update { it.copy(isLoading = true, loadingMessage = "Lade Länderkarten...") }
         try {
             FileLogger.log("MapViewModel: Initializing GraphHopper for $id")
             // Kacheln zuerst registrieren, damit die Karte auch bei fehlgeschlagenem Routing-Start angezeigt wird
@@ -1179,8 +1366,10 @@ class MapViewModel(
                 _uiState.value.activeVehicleId,
                 _uiState.value.hasTrailer
             )
+            observeRouteUpdates(routingService)
             saveSetting(KEY_ACTIVE_REGION, id)
             _uiState.update { it.copy(activeRegionId = id, isLoading = false) }
+            refreshInstalledRegions()
         } catch (e: Exception) {
             FileLogger.log("MapViewModel: GraphHopper initialization FAILED: ${e.message}", "ERROR")
             _uiState.update { it.copy(isLoading = false, showErrorDialog = e.message) }

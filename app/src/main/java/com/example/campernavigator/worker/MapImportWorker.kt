@@ -10,11 +10,14 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.example.campernavigator.country.CountryPack
+import com.example.campernavigator.country.CountryPackStore
 import com.example.campernavigator.util.ZipUtil
 import com.example.campernavigator.util.FileLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -98,12 +101,11 @@ class MapImportWorker(
             FileLogger.log("MapImportWorker: Could not start foreground service: ${e.message}")
         }
 
-        val regionId = inputData.getString(KEY_REGION_ID) ?: "Map"
         val uriString = inputData.getString(KEY_URI) ?: return@withContext Result.failure()
-        
+
         val lockFile = File(applicationContext.cacheDir, "import_map.lock")
-        val internalRoutingDir = File(applicationContext.filesDir, "routing")
-        val tempExtractDir = File(internalRoutingDir, "tmp_safe_extract")
+        val countriesDir = File(applicationContext.filesDir, CountryPackStore.ROOT)
+        val tempExtractDir = File(countriesDir, ".import_tmp")
         // MOVE tempZip to filesDir as cacheDir might have size quotas
         val tempZip = File(applicationContext.filesDir, "import_turbo.zip")
 
@@ -115,8 +117,7 @@ class MapImportWorker(
         lockFile.createNewFile()
 
         return@withContext try {
-            val finalDir = File(internalRoutingDir, regionId)
-            
+            countriesDir.mkdirs()
             // Clean up leftover extraction dir; keep a valid cached ZIP for resume
             tempExtractDir.deleteRecursively()
             tempExtractDir.mkdirs()
@@ -124,15 +125,8 @@ class MapImportWorker(
             val hasResumableZip = tempZip.exists() && tempZip.length() > 4000000000L && ZipUtil.checkIntegrity(tempZip)
             if (tempZip.exists() && !hasResumableZip) tempZip.delete()
 
-            val usableSpaceMb = internalRoutingDir.usableSpace / (1024 * 1024)
+            val usableSpaceMb = countriesDir.usableSpace / (1024 * 1024)
             FileLogger.log("MapImportWorker: Storage space available on /data: ${usableSpaceMb} MB")
-
-            // SOFORT-ERFOLG: Falls die Karte schon da ist
-            if (finalDir.exists() && File(finalDir, "nodes").exists() && File(finalDir, "edges").exists()) {
-                FileLogger.log("MapImportWorker: Map $regionId already complete. Success!")
-                setProgressAsync(workDataOf(KEY_PROGRESS to 100))
-                return@withContext Result.success(workDataOf(KEY_DISCOVERED_ID to regionId))
-            }
 
             // DIRECT ZIP EXTRACTION FROM NVME: Use ZipFile for large ZIP64 archives directly on NVMe
             val parsedUri = Uri.parse(uriString)
@@ -142,6 +136,7 @@ class MapImportWorker(
                 FileLogger.log("MapImportWorker: Direct ZIP64 extraction from NVMe file: ${directFile.absolutePath}")
                 if (tempZip.exists()) tempZip.delete()
                 if (!ZipUtil.checkIntegrity(directFile)) throw Exception("ZIP integrity check failed.")
+                checkManifest(directFile)
                 ZipUtil.unzip(directFile, tempExtractDir) { progress ->
                     lockFile.setLastModified(System.currentTimeMillis())
                     setProgressAsync(workDataOf(KEY_PROGRESS to progress))
@@ -155,6 +150,7 @@ class MapImportWorker(
                 }
                 setProgressAsync(workDataOf(KEY_PROGRESS to 30))
                 if (!ZipUtil.checkIntegrity(tempZip)) throw Exception("ZIP integrity check failed.")
+                checkManifest(tempZip)
 
                 ZipUtil.unzip(tempZip, tempExtractDir) { progress ->
                     lockFile.setLastModified(System.currentTimeMillis())
@@ -162,51 +158,30 @@ class MapImportWorker(
                 }
             }
 
-            // 5. FINALISIERUNG
-            fun findDataRoot(dir: File): File? {
-                if (File(dir, "nodes").exists()) return dir
-                return dir.listFiles()?.filter { it.isDirectory }?.firstNotNullOfOrNull { findDataRoot(it) }
+            // 5. FINALISIERUNG: the pack is laid out as in the .mpk (manifest.json, graph/, maps/, config/, rules/)
+            val manifestFile = File(tempExtractDir, "manifest.json")
+            val manifest = JSONObject(manifestFile.readText())
+            CountryPack.check(manifest)?.let { throw Exception(it) }
+            val pack = CountryPack(tempExtractDir, manifest)
+            if (!File(pack.graphDir, "nodes").isFile) throw Exception("Das Länderpaket enthält keine Routing-Daten (graph/).")
+            if (!pack.modelFile.isFile) throw Exception("Das Länderpaket enthält kein Routing-Modell (config/custom_model.json).")
+            if (!pack.mbtiles.isFile) FileLogger.log("MapImportWorker: ${pack.code} has no map tiles", "WARN")
+
+            // Swap in: the old pack's files may still be memory-mapped by the routing engine; on Linux they stay
+            // valid until unmapped, so the old directory is moved aside and deleted, and the engine reloads.
+            val finalDir = File(countriesDir, pack.code)
+            val oldDir = File(countriesDir, ".old_${pack.code}")
+            oldDir.deleteRecursively()
+            if (finalDir.exists() && !finalDir.renameTo(oldDir)) throw Exception("Vorhandene Karte ${pack.code} konnte nicht ersetzt werden.")
+            if (!tempExtractDir.renameTo(finalDir)) {
+                oldDir.renameTo(finalDir)
+                throw Exception("Länderkarte ${pack.code} konnte nicht abgelegt werden.")
             }
+            oldDir.deleteRecursively()
 
-            val dataRoot = findDataRoot(tempExtractDir) ?: throw Exception("Keine Routing-Daten gefunden.")
-            
-            // Suche nach mbtiles BEVOR wir irgendwas verschieben
-            val allFiles = mutableListOf<File>()
-            fun scan(d: File) { d.listFiles()?.forEach { if(it.isDirectory) scan(it) else allFiles.add(it) } }
-            scan(tempExtractDir)
-            val mbtilesFile = allFiles.find { it.name.endsWith(".mbtiles", ignoreCase = true) }
-            // The routing model defines the weights the landmarks were built with; a pack without it cannot be routed on.
-            val modelFile = allFiles.find { it.name == "custom_model.json" && it.parentFile?.name == "config" }
-                ?: throw Exception("Das Kartenpaket enthält kein Routing-Modell (config/custom_model.json). Bitte mit dem aktuellen MapBuilder neu erstellen.")
-            val manifestFile = allFiles.find { it.name == "manifest.json" && it.parentFile == modelFile.parentFile?.parentFile }
-
-            finalDir.deleteRecursively()
-            finalDir.mkdirs()
-
-            modelFile.copyTo(File(finalDir, "custom_model.json"), true)
-            manifestFile?.copyTo(File(finalDir, "manifest.json"), true)
-            
-            // 1. MBTiles verschieben (Absolute Prio)
-            if (mbtilesFile != null && mbtilesFile.exists()) {
-                val targetMbtiles = File(finalDir, "map.mbtiles")
-                FileLogger.log("MapImportWorker: Moving MBTiles ${mbtilesFile.name} to ${targetMbtiles.absolutePath}")
-                if (!mbtilesFile.renameTo(targetMbtiles)) {
-                    mbtilesFile.copyTo(targetMbtiles, true)
-                }
-            }
-
-            // 2. Routing-Daten verschieben
-            FileLogger.log("MapImportWorker: Moving routing data from ${dataRoot.name}...")
-            dataRoot.listFiles()?.forEach { file ->
-                if (!file.name.endsWith(".mbtiles", ignoreCase = true)) {
-                    val target = File(finalDir, file.name)
-                    if (!file.renameTo(target)) file.copyRecursively(target, true)
-                }
-            }
-            
-            FileLogger.log("IMPORT COMPLETED: $regionId")
+            FileLogger.log("IMPORT COMPLETED: ${pack.code} (${pack.packageId})")
             if (tempZip.exists()) tempZip.delete()
-            Result.success(workDataOf(KEY_DISCOVERED_ID to regionId))
+            Result.success(workDataOf(KEY_DISCOVERED_ID to pack.code))
         } catch (e: Exception) {
             FileLogger.log("IMPORT ERROR: ${e.message}", "ERROR")
             Result.failure(workDataOf(KEY_ERROR_MESSAGE to (e.message ?: "Unbekannter Fehler")))
@@ -214,6 +189,16 @@ class MapImportWorker(
             lockFile.delete()
             tempExtractDir.deleteRecursively()
         }
+    }
+
+    /** Rejects packs this app cannot use before spending minutes on extracting them. */
+    private fun checkManifest(zip: File) {
+        val text = java.util.zip.ZipFile(zip).use { zf ->
+            val entry = zf.getEntry("manifest.json")
+                ?: throw Exception("Kein Länderpaket: manifest.json fehlt. Bitte ein Länderpaket (CountryPack_…mpk) wählen.")
+            zf.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+        CountryPack.check(JSONObject(text))?.let { throw Exception(it) }
     }
 
     private suspend fun copyFromContentResolver(uri: Uri, target: File, lockFile: File) {
