@@ -773,7 +773,6 @@ class MapViewModel(
         }
     }
 
-    fun updateNightMode(lux: Float) { if (_uiState.value.mapMode == MapMode.AUTO) { val isNight = lux < 20f; if (_uiState.value.isNightMode != isNight) _uiState.update { it.copy(isNightMode = isNight) } } }
     fun updateNightMode(isNight: Boolean) { if (_uiState.value.isNightMode != isNight) _uiState.update { it.copy(isNightMode = isNight) } }
     fun onNavigationCameraReady() { if (!_uiState.value.isNavigating || _uiState.value.isGuidanceActive) return; _uiState.update { it.copy(isGuidanceActive = true) } }
     fun toggleMapOrientation() { val newValue = !_uiState.value.isNorthUp; _uiState.update { it.copy(isNorthUp = newValue) }; saveSetting(KEY_NORTH_UP, newValue) }
@@ -1241,7 +1240,12 @@ class MapViewModel(
             vehicleManager.importVehicle(name, uri)
         }
     }
-    fun deleteVehicle(id: String) { vehicleManager.deleteVehicle(id); refreshInstalledVehicles() }
+    /** Deletes an installed vehicle profile; the active one cannot be deleted (exactly one stays active). */
+    fun deleteVehicle(id: String) {
+        if (id == _uiState.value.activeVehicleId) return
+        vehicleManager.deleteVehicle(id)
+        refreshInstalledVehicles()
+    }
     /** [adoptTrailer]: after an import, take the pack's trailer setting over into the "Mit Anhänger" switch. */
     fun loadVehicle(id: String, adoptTrailer: Boolean = false) {
         viewModelScope.launch {

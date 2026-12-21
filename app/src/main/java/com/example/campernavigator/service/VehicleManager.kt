@@ -45,13 +45,13 @@ class VehicleManager(
         }
     }
 
+    /** Deletes the vehicle pack [vehicleId] (external storage, plus a legacy copy in internal storage). */
     fun deleteVehicle(vehicleId: String): Boolean {
-        val vehicleDir = File(context.getExternalFilesDir(null), "vehicles/$vehicleId")
-        return if (vehicleDir.exists()) {
-            vehicleDir.deleteRecursively()
-        } else {
-            false
-        }
+        val dirs = listOfNotNull(
+            context.getExternalFilesDir(null)?.let { File(it, "vehicles/$vehicleId") },
+            File(context.filesDir, "vehicles/$vehicleId")
+        ).filter { it.exists() }
+        return dirs.isNotEmpty() && dirs.all { it.deleteRecursively() }
     }
 
     fun importVehicle(vehicleId: String, uri: Uri) {

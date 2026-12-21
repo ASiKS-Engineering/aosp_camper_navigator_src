@@ -57,6 +57,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MyLocation
@@ -150,6 +152,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -298,30 +301,19 @@ fun MapScreen(
         }
     }
 
-    DisposableEffect(uiState.mapMode) {
-        val sensorManager = context.getSystemService(android.content.Context.SENSOR_SERVICE) as android.hardware.SensorManager
-        val lightSensor = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_LIGHT)
-        
-        val listener = object : android.hardware.SensorEventListener {
-            override fun onSensorChanged(event: android.hardware.SensorEvent) {
-                val lux = event.values[0]
-                viewModel.updateNightMode(lux)
+    // Day/night: in AUTO the map follows the system day/night mode (car: VHAL NIGHT_MODE via
+    // CarNightService, later driven by the light sensor), so the whole UI switches together.
+    val systemNight = (LocalConfiguration.current.uiMode and
+        android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+        android.content.res.Configuration.UI_MODE_NIGHT_YES
+    LaunchedEffect(uiState.mapMode, systemNight) {
+        viewModel.updateNightMode(
+            when (uiState.mapMode) {
+                com.example.campernavigator.ui.map.MapMode.AUTO -> systemNight
+                com.example.campernavigator.ui.map.MapMode.NIGHT -> true
+                com.example.campernavigator.ui.map.MapMode.DAY -> false
             }
-            override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
-        }
-        
-        if (uiState.mapMode == com.example.campernavigator.ui.map.MapMode.AUTO && lightSensor != null) {
-            sensorManager.registerListener(listener, lightSensor, android.hardware.SensorManager.SENSOR_DELAY_UI)
-        } else if (uiState.mapMode == com.example.campernavigator.ui.map.MapMode.AUTO) {
-            // AAOS / Head Unit Fallback: Use default day mode if no light sensor available
-            viewModel.updateNightMode(false)
-        } else {
-            viewModel.updateNightMode(uiState.mapMode == com.example.campernavigator.ui.map.MapMode.NIGHT)
-        }
-
-        onDispose {
-            sensorManager.unregisterListener(listener)
-        }
+        )
     }
 
     val mapView = remember(context) {
@@ -3422,26 +3414,54 @@ fun VehicleManagementSection(
         androidx.compose.ui.window.Dialog(onDismissRequest = { showVehicleDialog = false }) {
             Surface(modifier = Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.7f), shape = MaterialTheme.shapes.extraLarge, tonalElevation = 8.dp) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Installierte Fahrzeuge", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 16.dp))
+                    Text("Installierte Fahrzeuge", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 4.dp))
+                    Text("Es ist immer genau ein Fahrzeug aktiv; Routen werden für dessen Maße und Gewicht berechnet.",
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
+                    var confirmDelete by remember { mutableStateOf<String?>(null) }
                     LazyColumn(modifier = Modifier.weight(1f)) {
-                        items(installedVehicleIds.toList()) { vehicleId ->
+                        items(installedVehicleIds.sorted()) { vehicleId ->
+                            val isActive = vehicleId == activeVehicleId
                             ListItem(
-                                headlineContent = { Text(vehicleId, fontWeight = if (vehicleId == activeVehicleId) androidx.compose.ui.text.font.FontWeight.Bold else null) },
+                                leadingContent = {
+                                    if (isActive) {
+                                        Icon(Icons.Default.CheckCircle, "Aktiv", tint = MaterialTheme.colorScheme.primary)
+                                    } else {
+                                        Icon(Icons.Default.RadioButtonUnchecked, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                },
+                                headlineContent = { Text(vehicleId, fontWeight = if (isActive) FontWeight.Bold else null) },
+                                supportingContent = {
+                                    Text(if (isActive) "Aktives Fahrzeug – zum Löschen zuerst ein anderes aktivieren" else "Nicht aktiv")
+                                },
                                 trailingContent = {
-                                    Row {
-                                        if (vehicleId != activeVehicleId) {
-                                            IconButton(onClick = { onLoadVehicle(vehicleId); showVehicleDialog = false }) {
-                                                Icon(Icons.Default.PlayArrow, "Laden", tint = MaterialTheme.colorScheme.primary)
+                                    if (!isActive) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            TextButton(onClick = { onLoadVehicle(vehicleId); showVehicleDialog = false }) {
+                                                Text("Aktivieren")
                                             }
-                                        }
-                                        IconButton(onClick = { onDeleteVehicle(vehicleId) }) {
-                                            Icon(Icons.Default.Delete, "Löschen", tint = MaterialTheme.colorScheme.error)
+                                            IconButton(onClick = { confirmDelete = vehicleId }) {
+                                                Icon(Icons.Default.Delete, "Löschen", tint = MaterialTheme.colorScheme.error)
+                                            }
                                         }
                                     }
                                 }
                             )
                             HorizontalDivider()
                         }
+                    }
+                    confirmDelete?.let { vehicleId ->
+                        AlertDialog(
+                            onDismissRequest = { confirmDelete = null },
+                            title = { Text("$vehicleId löschen?") },
+                            text = { Text("Das Fahrzeugprofil $vehicleId wird gelöscht. Es kann später erneut importiert werden.") },
+                            confirmButton = {
+                                Button(
+                                    onClick = { onDeleteVehicle(vehicleId); confirmDelete = null },
+                                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                ) { Text("Löschen") }
+                            },
+                            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Abbrechen") } }
+                        )
                     }
                     Button(onClick = { showVehicleDialog = false }, modifier = Modifier.align(Alignment.End)) { Text("Schließen") }
                 }
