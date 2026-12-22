@@ -117,6 +117,25 @@ class GraphHopperRoutingService(
         /** Set by the map builder's speed limit estimation (GraphHopper max_speed_calculator). */
         const val MAX_SPEED_ESTIMATED = "max_speed_estimated"
 
+        /**
+         * A* epsilon (weighted A*) for vehicles with a speed limit. The packs' landmarks are computed for the pack
+         * model (up to 130 km/h); with a vehicle limited to e.g. 80 km/h they are weak bounds and the exact search
+         * explores huge areas: Hamburg → München with trailer took 16.8 s on the Pi, 0.48 s with 1.3, the route
+         * about as fast. On 150 random routes per vehicle (EpsilonRealDataTest) routes got 0.0–0.14 % worse on
+         * average (max 1.9 %) and 1.2–2.4× faster with an 80 km/h limit; without a limit 1.3 gains nothing.
+         * 1.6 is pathologically slow in GraphHopper 11 (69 s), so do not raise it.
+         */
+        const val ROUTING_EPSILON = 1.3
+        /** Vehicles limited to at most this speed (km/h) route with [ROUTING_EPSILON]. */
+        const val EPSILON_MAX_SPEED_KMH = 100.0
+
+        /** Epsilon of requests that do not name one; set from the vehicle model by GraphHopperEngine ([epsilonFor]). */
+        @Volatile var defaultEpsilon = 1.0
+
+        /** [ROUTING_EPSILON] if [model] limits the speed to at most [EPSILON_MAX_SPEED_KMH], else 1 (exact). */
+        fun epsilonFor(model: com.graphhopper.util.CustomModel): Double =
+            if ((PackRouting.speedLimit(model) ?: Double.MAX_VALUE) <= EPSILON_MAX_SPEED_KMH) ROUTING_EPSILON else 1.0
+
         /** "camper_trailer" if the graph has it and a trailer is attached, else "camper" (or the graph's first profile). */
         fun profileName(hopper: GraphHopper, hasTrailer: Boolean): String {
             val loadedProfiles = hopper.profiles.map { it.name }
@@ -133,7 +152,8 @@ class GraphHopperRoutingService(
          * Request as the app routes. [full] = false: only weight, time and distance (no geometry, instructions or details),
          * for evaluating candidates when routes are stitched across country packs.
          */
-        fun newRequest(hopper: GraphHopper, points: List<LatLng>, hasTrailer: Boolean, full: Boolean): GHRequest =
+        fun newRequest(hopper: GraphHopper, points: List<LatLng>, hasTrailer: Boolean, full: Boolean,
+                       epsilon: Double = defaultEpsilon): GHRequest =
             GHRequest().apply {
                 points.forEach { addPoint(com.graphhopper.util.shapes.GHPoint(it.latitude, it.longitude)) }
                 setProfile(profileName(hopper, hasTrailer))
@@ -149,6 +169,7 @@ class GraphHopperRoutingService(
                 putHint("index.high_resolution", true)
                 putHint("curbside", "any")
                 putHint("ch.disable", true)
+                putHint("astarbi.epsilon", epsilon)
                 algorithm = "astarbi"
             }
 

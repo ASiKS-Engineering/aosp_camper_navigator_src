@@ -62,6 +62,9 @@ class GraphHopperEngine(val context: Context) {
             CountryTiles.setPacks(packs)
 
             val vehicle = loadVehicleModel(config.vehicleId, trailer)
+            // vehicles with a speed limit: weighted A* (the pack landmarks are weak bounds for them)
+            GraphHopperRoutingService.defaultEpsilon = GraphHopperRoutingService.epsilonFor(vehicle)
+            FileLogger.log("GraphHopperEngine: speed limit ${PackRouting.speedLimit(vehicle)} km/h → A* epsilon ${GraphHopperRoutingService.defaultEpsilon}")
             val shortest = routingMode == RoutingMode.SHORTEST
             val loaded = HashMap<String, CountryGraph>()
             val failures = ArrayList<String>()

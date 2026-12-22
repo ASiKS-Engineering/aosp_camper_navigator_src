@@ -233,6 +233,8 @@ class CrossBorderRouter(
         b: LatLng,
         hasTrailer: Boolean,
         seed: List<Gate>? = null,
+        /** Gate ids the route must not use (alternatives over other crossings); also skips the single-graph routes. */
+        excludeGates: Set<Int> = emptySet(),
         isActive: () -> Boolean = { true },
         onPlan: (Plan) -> Unit = {},
     ): Plan? {
@@ -269,7 +271,7 @@ class CrossBorderRouter(
         val homeB = homeOf(b)?.code?.takeIf { it in nodeB } ?: nodeB.keys.first()
         log("CrossBorderRouter: solve ${fmt(a)} → ${fmt(b)} ($homeA→$homeB, trailer=$hasTrailer)")
         val singles = nodeA.keys.filter { it in nodeB }.sortedBy { if (it == homeA) 0 else if (it == homeB) 1 else 2 }
-        for (c in singles) {
+        for (c in if (excludeGates.isEmpty()) singles else emptyList()) {
             if (!isActive()) return best
             val cost = query("single", graphs.getValue(c), a, b)
             if (cost != null) offer(Plan(listOf(PlanLeg(c, a, b)), cost))
@@ -300,6 +302,7 @@ class CrossBorderRouter(
             for ((endId, chain) in overlay.chainsFrom(s, homeA, homeB)) {
                 val e = endGates[endId] ?: continue
                 if (sameCountry && e === s) continue
+                if (excludeGates.isNotEmpty() && chain.gates.any { it.id in excludeGates }) continue
                 val le = lbEnd.getValue(e.id)
                 if (le == Double.MAX_VALUE) continue
                 candidates.add(Candidate(s, chain, e, ls + chain.weight + le))

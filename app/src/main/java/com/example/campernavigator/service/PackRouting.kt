@@ -51,6 +51,12 @@ object PackRouting {
      * Trailer switch: adds the combination's length and weight on top of [vehicle]. Only blocks more edges,
      * so the landmarks of the pack stay valid.
      */
+    /** The speed limit (km/h) [model] applies to all roads ("if": "true", "limit_to": n), the lowest if several; null if none. */
+    fun speedLimit(model: CustomModel): Double? = model.speed
+        .filter { it.operation == Statement.Op.LIMIT && it.condition.trim() == "true" }
+        .mapNotNull { it.value.trim().toDoubleOrNull() }
+        .minOrNull()
+
     fun withTrailer(vehicle: CustomModel, height: Double, width: Double, totalLength: Double, totalWeight: Double): CustomModel =
         CustomModel.merge(vehicle, dimensionModel(height, width, totalLength, totalWeight))
 
@@ -59,11 +65,14 @@ object PackRouting {
     /** [model] is read for every request, so the vehicle model can change without reloading the graph. */
     fun createHopper(model: () -> CustomModel): GraphHopper = object : GraphHopper() {
         override fun createWeightingFactory(): WeightingFactory = WeightingFactory { _, hints, _ ->
-            PackCustomWeighting(
+            val base = PackCustomWeighting(
                 encodingManager,
                 model(),
                 hints.getDouble("heading_penalty", PackCustomWeighting.DEFAULT_HEADING_PENALTY)
             )
+            // alternative routes: the edges of earlier routes cost more
+            val penalised = AltPenalties.get(hints.getInt(AltPenalties.HINT, -1))
+            if (penalised == null) base else PenaltyWeighting(base, penalised, hints.getDouble(AltPenalties.FACTOR_HINT, 1.5))
         }
     }
 
