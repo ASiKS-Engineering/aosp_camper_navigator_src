@@ -330,6 +330,9 @@ fun MapScreen(
     val mapView = remember(context) {
         FileLogger.log("MapScreen: Creating MapView instance")
         val view = MapView(context)
+        // The map takes no rotary focus: neither it nor its attribution icon can be used with the controller, and as
+        // the first focusable views of the window the RotaryService would park its first focus on them, invisibly.
+        blockRotaryFocus(view)
         // IMPORTANT: onCreate must only be called once.
         // If Activity is moved, onStart/onResume is sufficient.
         view.onCreate(null)
@@ -917,6 +920,7 @@ fun MapScreen(
 
                     getMapAsync { map ->
                         mapInstance = map
+                        blockRotaryFocus(this) // views the map adds once it is ready
                         
                         // Zoom-Limits festlegen
                         map.setMaxZoomPreference(19.0) // Prevents zoom closer than approx 25m scale (was 20.0)
@@ -3971,4 +3975,15 @@ private fun EstimatedSpeedLimitLabel(modifier: Modifier = Modifier) {
         style = MaterialTheme.typography.labelSmall,
         modifier = modifier
     )
+}
+
+/**
+ * Takes [view] and all views below it out of the rotary focus chain. Each view has to be made non-focusable itself: the
+ * RotaryService reads the focusable flag of every node and would still pick a child of a FOCUS_BLOCK_DESCENDANTS group,
+ * fail to focus it and then move on to another window.
+ */
+private fun blockRotaryFocus(view: android.view.View) {
+    view.isFocusable = false
+    view.isFocusableInTouchMode = false
+    if (view is android.view.ViewGroup) for (i in 0 until view.childCount) blockRotaryFocus(view.getChildAt(i))
 }
