@@ -150,17 +150,21 @@ class GraphHopperRoutingService(
 
         /**
          * Request as the app routes. [full] = false: only weight, time and distance (no geometry, instructions or details),
-         * for evaluating candidates when routes are stitched across country packs.
+         * for evaluating candidates when routes are stitched across country packs. [edgeIds]: path detail "edge_id"
+         * (with [full]). [penaltyId]: penalised edges registered in [AltPenalties], weighted with [penaltyFactor].
          */
         fun newRequest(hopper: GraphHopper, points: List<LatLng>, hasTrailer: Boolean, full: Boolean,
-                       epsilon: Double = defaultEpsilon): GHRequest =
+                       epsilon: Double = defaultEpsilon, edgeIds: Boolean = false,
+                       penaltyId: Int = -1, penaltyFactor: Double = 1.2): GHRequest =
             GHRequest().apply {
                 points.forEach { addPoint(com.graphhopper.util.shapes.GHPoint(it.latitude, it.longitude)) }
                 setProfile(profileName(hopper, hasTrailer))
                 if (full) {
                     // max_speed_estimated only exists in map packs built with speed limit estimation.
                     setPathDetails(listOf("max_speed", "average_speed") +
-                        if (hopper.encodingManager.hasEncodedValue(MAX_SPEED_ESTIMATED)) listOf(MAX_SPEED_ESTIMATED) else emptyList())
+                        (if (hopper.encodingManager.hasEncodedValue(MAX_SPEED_ESTIMATED)) listOf(MAX_SPEED_ESTIMATED) else emptyList()) +
+                        (if (edgeIds) listOf("edge_id") else emptyList()) +
+                        RouteAttributes.DETAILS.filter { hasDetail(hopper, it) })
                 } else {
                     putHint("instructions", false)
                     putHint("calc_points", false)
@@ -170,8 +174,16 @@ class GraphHopperRoutingService(
                 putHint("curbside", "any")
                 putHint("ch.disable", true)
                 putHint("astarbi.epsilon", epsilon)
+                if (penaltyId >= 0) {
+                    putHint(AltPenalties.HINT, penaltyId)
+                    putHint(AltPenalties.FACTOR_HINT, penaltyFactor)
+                }
                 algorithm = "astarbi"
             }
+
+        /** street_ref/street_name come from the edges' key values, the others from encoded values. */
+        private fun hasDetail(hopper: GraphHopper, name: String) =
+            name == "street_ref" || name == "street_name" || hopper.encodingManager.hasEncodedValue(name)
 
         fun toRoute(hopper: GraphHopper, bestPath: com.graphhopper.ResponsePath, translation: com.graphhopper.util.Translation =
             hopper.translationMap.getWithFallBack(java.util.Locale.GERMAN)): Route {
@@ -221,7 +233,10 @@ class GraphHopperRoutingService(
                 time = bestPath.time,
                 instructions = instructions,
                 speedLimits = speedLimits,
-                segmentSpeedKmh = segmentSpeedKmh
+                segmentSpeedKmh = segmentSpeedKmh,
+                attributes = RouteAttributes.from(points, RouteAttributes.DETAILS.associateWith { name ->
+                    bestPath.pathDetails[name].orEmpty().map { RouteAttributes.Companion.Span(it.first, it.last, it.value) }
+                }),
             )
         }
     }

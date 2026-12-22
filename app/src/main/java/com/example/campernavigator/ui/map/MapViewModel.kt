@@ -28,6 +28,8 @@ import com.example.campernavigator.service.RoadContext
 import com.example.campernavigator.service.RoadSpeedLimit
 import com.example.campernavigator.service.SignPlaceSelector
 import com.example.campernavigator.service.Route
+import com.example.campernavigator.service.RouteChoice
+import com.example.campernavigator.service.RouteChoiceState
 import com.example.campernavigator.service.RoutingService
 import com.example.campernavigator.service.SpeedLimitInfo
 import com.example.campernavigator.service.SearchResult
@@ -102,6 +104,12 @@ data class CountryInfo(
 
 data class MapUiState(
     val currentRoute: Route? = null,
+    /** Choice before the start: the recommended route and its alternatives; empty while navigating or without a route. */
+    val routeChoices: List<RouteChoice> = emptyList(),
+    /** Index of [currentRoute] in [routeChoices]. */
+    val selectedRouteIndex: Int = 0,
+    /** Alternatives to the recommended route are still being searched. */
+    val isSearchingAlternatives: Boolean = false,
     val selectedVehicle: VehicleProfile = VehicleProfile("Standard Camper", VehicleType.CAMPER, 3.2, 2.3, 6.0, 3.5,
         VehiclePackInfo.DEFAULT_TRAILER_LENGTH, VehiclePackInfo.DEFAULT_TRAILER_WEIGHT),
     val isLoading: Boolean = false,
@@ -782,11 +790,14 @@ class MapViewModel(
     fun calculateRoute(start: LatLng, end: LatLng, waypoints: List<LatLng> = emptyList()) {
         // The latest request wins: a superseded calculation must not overwrite the newer route.
         routeJob?.cancel()
+        cancelAlternatives()
         routeJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, loadingMessage = "Berechne Route...") }
             try {
                 val route = routingService.calculateRoute(start, end, _uiState.value.selectedVehicle, _uiState.value.hasTrailer, waypoints)
                 _uiState.update { it.copy(currentRoute = route, isLoading = false, destinationPoint = end, waypoints = waypoints) }
+                // alternatives only for the choice before the start, and not with waypoints
+                if (route != null && waypoints.isEmpty() && !_uiState.value.isNavigating) searchAlternatives(route)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -795,13 +806,62 @@ class MapViewModel(
         }
     }
 
+    private var alternativesJob: Job? = null
+
+    /** Shows [best] as the recommended route and adds alternatives as the search finds them. */
+    private fun searchAlternatives(best: Route) {
+        alternativesJob?.cancel()
+        val initial = RouteChoiceState.of(best)
+        _uiState.update { it.copy(routeChoices = initial.choices, selectedRouteIndex = initial.selected, isSearchingAlternatives = true) }
+        val service = routingService
+        alternativesJob = viewModelScope.launch {
+            try {
+                val found = service.alternatives(best) { alternatives -> publishChoices(best, alternatives) }
+                publishChoices(best, found)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.log("MapViewModel: alternatives failed: ${e.message}", "WARN")
+            } finally {
+                _uiState.update { if (it.routeChoices.firstOrNull()?.route === best) it.copy(isSearchingAlternatives = false) else it }
+            }
+        }
+    }
+
+    /** New alternatives for [best], if its choice is still shown; the selected route stays selected if it is still in it. */
+    private fun publishChoices(best: Route, alternatives: List<Route>) {
+        _uiState.update { s ->
+            if (s.isNavigating) return@update s
+            val next = RouteChoiceState(s.routeChoices, s.selectedRouteIndex).withAlternatives(best, alternatives) ?: return@update s
+            s.copy(routeChoices = next.choices, selectedRouteIndex = next.selected, currentRoute = next.selectedRoute)
+        }
+    }
+
+    private fun cancelAlternatives() {
+        alternativesJob?.cancel()
+        alternativesJob = null
+        _uiState.update { it.copy(routeChoices = emptyList(), selectedRouteIndex = 0, isSearchingAlternatives = false) }
+    }
+
+    /** Shows the route [index] of the choice as the route to drive. */
+    fun selectRoute(index: Int) {
+        _uiState.update { s ->
+            if (s.isNavigating) return@update s
+            val next = RouteChoiceState(s.routeChoices, s.selectedRouteIndex).select(index) ?: return@update s
+            s.copy(selectedRouteIndex = next.selected, currentRoute = next.selectedRoute)
+        }
+    }
+
     fun clearRoute() {
+        cancelAlternatives()
         stopDemoSimulation()
         lastRoutePointIndex = 0
         _uiState.update { it.copy(currentRoute = null, destinationPoint = null, waypoints = emptyList(), isNavigating = false, isGuidanceActive = false) }
     }
     fun startNavigation() {
         if (_uiState.value.currentRoute == null) return
+        // the selected route is driven; the choice is over
+        cancelAlternatives()
         lastSpokenInstructionIndex = -1
         wasCurrentInstructionSpoken = false
         lastRoutePointIndex = 0
@@ -809,6 +869,7 @@ class MapViewModel(
         if (_uiState.value.isDemoMode) startDemoSimulation()
     }
     fun stopNavigation() {
+        cancelAlternatives()
         val wasDemo = _uiState.value.isDemoMode
         stopDemoSimulation()
         lastRoutePointIndex = 0
@@ -1346,6 +1407,8 @@ class MapViewModel(
                 FileLogger.log("MapViewModel: better route found, ${update.savedMs / 1000} s faster via ${update.via}")
                 if (state.isNavigating) lastRoutePointIndex = 0
                 _uiState.update { it.copy(currentRoute = update.route, routeNotice = "Schnellere Route gefunden: $minutes min kürzer (${update.via})") }
+                // before the start: the alternatives belong to the replaced route
+                if (!state.isNavigating && state.routeChoices.firstOrNull()?.route === update.previous) searchAlternatives(update.route)
                 launch {
                     delay(8000)
                     _uiState.update { if (it.routeNotice?.startsWith("Schnellere Route") == true) it.copy(routeNotice = null) else it }

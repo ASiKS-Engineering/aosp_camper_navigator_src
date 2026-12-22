@@ -1,7 +1,6 @@
 package com.example.campernavigator.country
 
 import com.example.campernavigator.model.VehicleProfile
-import com.example.campernavigator.service.BorderCrossing
 import com.example.campernavigator.service.GraphHopperRoutingService
 import com.example.campernavigator.service.RoadContext
 import com.example.campernavigator.service.RoadSpeedLimit
@@ -49,6 +48,8 @@ class CountryRoutingService(private val snapshot: () -> CountrySnapshot?) : Rout
 
     /** Gates of the last plan per destination of a part, so a reroute towards it keeps its crossing. */
     @Volatile private var lastGates: List<Pair<LatLng, List<Gate>>> = emptyList()
+    /** The last route returned (or published as an update), for [alternatives]. */
+    @Volatile private var lastBuilt: RouteBuilder.Built? = null
 
     private fun requireSnapshot(): CountrySnapshot =
         snapshot()?.takeIf { it.graphs.isNotEmpty() } ?: throw Exception("Keine Länderkarten geladen.")
@@ -104,7 +105,10 @@ class CountryRoutingService(private val snapshot: () -> CountrySnapshot?) : Rout
             best.get(i) ?: throw (errors[i] ?: Exception(
                 "Keine Route gefunden (${describe(parts[i].first)} → ${describe(parts[i].second)})."))
         }
-        val route = withContext(Dispatchers.IO) { build(snap, shown, hasTrailer) }
+        val builder = RouteBuilder(snap, hasTrailer)
+        val built = withContext(Dispatchers.IO) { builder.build(shown.map { it.legs }) }
+        val route = built.route
+        lastBuilt = built
         val searchMs = System.currentTimeMillis() - t0
         FileLogger.log("CountryRouting: shown after $searchMs ms: ${shown.joinToString(" | ") { it.description }} " +
             "(${route.time / 60000} min, ${(route.distance / 1000).toInt()} km), search ${if (job.isCompleted) "complete" else "continues"}")
@@ -120,8 +124,10 @@ class CountryRoutingService(private val snapshot: () -> CountrySnapshot?) : Rout
                 "${final.joinToString(" | ") { it.description }}, saves ${savedMs / 1000} s")
             if (savedWeight <= 0 || savedMs < MIN_UPDATE_SAVING_MS) return@launch
             try {
-                val better = build(snap, final, hasTrailer)
+                val betterBuilt = builder.build(final.map { it.legs })
+                val better = betterBuilt.route
                 remember(parts, final)
+                if (lastBuilt === built) lastBuilt = betterBuilt
                 updates.tryEmit(RouteUpdate(previous = route, route = better, savedMs = savedMs,
                     via = final.flatMap { it.gates }.joinToString(", ") { describeGate(it) }))
             } catch (e: Exception) {
@@ -135,46 +141,15 @@ class CountryRoutingService(private val snapshot: () -> CountrySnapshot?) : Rout
         lastGates = parts.indices.map { parts[it].second to plans[it].gates }
     }
 
-    /** Full routes (geometry, instructions, details) for the legs of the plans, joined. */
-    private fun build(snap: CountrySnapshot, plans: List<Plan>, hasTrailer: Boolean): Route {
-        val routes = ArrayList<Route>()
-        val joins = ArrayList<RouteStitcher.Join>()
-        plans.forEachIndexed { p, plan ->
-            plan.legs.forEachIndexed { l, leg ->
-                val g = snap.graphs[leg.country] ?: throw Exception("Land ${leg.country} nicht geladen.")
-                val resp = g.hopper.route(GraphHopperRoutingService.newRequest(g.hopper, listOf(leg.from, leg.to), hasTrailer, full = true))
-                if (resp.hasErrors()) throw Exception(resp.errors.joinToString(", ") { it.message ?: "Routing-Fehler" })
-                if (routes.isNotEmpty()) joins.add(if (l == 0) RouteStitcher.Join.VIA else RouteStitcher.Join.BORDER)
-                routes.add(GraphHopperRoutingService.toRoute(g.hopper, resp.best))
-            }
-            if (p == plans.size - 1 && joins.size != routes.size - 1) error("join count")
+    override suspend fun alternatives(route: Route, onFound: (List<Route>) -> Unit): List<Route> {
+        val built = lastBuilt?.takeIf { it.route === route } ?: return emptyList()
+        val snap = requireSnapshot()
+        return withContext(Dispatchers.Default) {
+            val job = coroutineContext[Job]
+            AlternativeRoutes(snap, log = { FileLogger.log(it) })
+                .find(built, isActive = { job?.isActive != false }) { options -> onFound(options.map { it.route }) }
+                .map { it.route }
         }
-        val route = RouteStitcher.concat(routes, joins)
-        return route.copy(borderCrossings = borderCrossings(snap, route.points))
-    }
-
-    /** Country changes along the route (country areas, checked about every [CROSSING_STEP_M]). */
-    private fun borderCrossings(snap: CountrySnapshot, points: List<LatLng>): List<BorderCrossing> {
-        val packs = snap.graphs.values.map { it.pack }
-        fun countryOf(p: LatLng): String? = packs.firstOrNull { it.inCore(p.latitude, p.longitude) }?.code
-        val out = ArrayList<BorderCrossing>()
-        var current: String? = points.firstOrNull()?.let { countryOf(it) }
-        var lastChecked = 0
-        var sinceCheck = 0.0
-        for (i in 1 until points.size) {
-            sinceCheck += CrossBorderRouter.distanceM(points[i - 1], points[i])
-            if (sinceCheck < CROSSING_STEP_M && i != points.size - 1) continue
-            sinceCheck = 0.0
-            val c = countryOf(points[i])
-            if (c != null && c != current) {
-                // the exact point: first point after the last check that lies in the new country
-                val at = (lastChecked + 1..i).firstOrNull { countryOf(points[it]) == c } ?: i
-                out.add(BorderCrossing(at, current, c))
-                current = c
-            }
-            lastChecked = i
-        }
-        return out
     }
 
     private fun describe(p: LatLng) = "%.4f, %.4f".format(java.util.Locale.ROOT, p.latitude, p.longitude)
@@ -199,6 +174,5 @@ class CountryRoutingService(private val snapshot: () -> CountrySnapshot?) : Rout
         /** A better route found later must save at least this much time to replace the shown one. */
         const val MIN_UPDATE_SAVING_MS = 60_000L
         private const val SEED_MATCH_M = 100.0
-        private const val CROSSING_STEP_M = 150.0
     }
 }

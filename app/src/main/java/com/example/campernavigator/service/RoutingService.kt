@@ -38,7 +38,9 @@ data class Route(
     /** Modelled travel speed in km/h for each segment points[i] -> points[i + 1] (includes the vehicle's speed limit). */
     val segmentSpeedKmh: FloatArray? = null,
     /** Where the route enters another country (routing across country packs). */
-    val borderCrossings: List<BorderCrossing> = emptyList()
+    val borderCrossings: List<BorderCrossing> = emptyList(),
+    /** What the route drives on (roads, toll, ferries, ...), for describing it among alternatives. */
+    val attributes: RouteAttributes = RouteAttributes(),
 )
 
 /** The route enters country [to] at points[pointIndex]; [from] is the country before (null if unknown). */
@@ -64,6 +66,13 @@ interface RoutingService {
         hasTrailer: Boolean = false,
         waypoints: List<LatLng> = emptyList()
     ): Route?
+
+    /**
+     * Up to two alternatives to [route], a route this service returned last (from [calculateRoute] or [routeUpdates]),
+     * fastest first; empty if there are none or [route] is not the last one. [onFound] gets the list each time it
+     * grows or changes while the search goes on.
+     */
+    suspend fun alternatives(route: Route, onFound: (List<Route>) -> Unit = {}): List<Route> = emptyList()
 
     suspend fun getStreetName(location: LatLng): String?
 

@@ -28,6 +28,7 @@ object RouteStitcher {
         routes[0].segmentSpeedKmh?.let { s -> s.forEach { speeds.add(it) } }
         var distance = routes[0].distance
         var time = routes[0].time
+        var attributes = routes[0].attributes
 
         for (k in 1 until routes.size) {
             val r = routes[k]
@@ -63,6 +64,7 @@ object RouteStitcher {
             }
             distance += r.distance
             time += r.time
+            attributes += r.attributes
         }
         if (speeds.size != points.size - 1) speedsKnown = false
         return Route(
@@ -72,6 +74,7 @@ object RouteStitcher {
             instructions = instructions,
             speedLimits = mergeAdjacent(speedLimits),
             segmentSpeedKmh = if (speedsKnown) speeds.toFloatArray() else null,
+            attributes = attributes,
         )
     }
 

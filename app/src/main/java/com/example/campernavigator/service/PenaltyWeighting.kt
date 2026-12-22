@@ -7,14 +7,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * [base] with the weight of the edges in [edges] multiplied by [factor] (> 1): routing again with the edges of the
- * best route penalised yields an alternative that differs where a detour costs little. Penalising only raises
- * weights, so landmark bounds of [base] stay valid.
+ * [base] with penalised edges: each of the [layers] that contains an edge multiplies its weight by [factor] (> 1).
+ * Routing again with the edges of the best route penalised yields an alternative that differs where a detour costs
+ * little; a second layer (the first alternative) pushes the next one away from both. Penalising only raises weights,
+ * so landmark bounds of [base] stay valid. Travel times stay those of [base].
  */
-class PenaltyWeighting(private val base: Weighting, private val edges: BitSet, private val factor: Double) : Weighting by base {
+class PenaltyWeighting(private val base: Weighting, private val layers: List<BitSet>, private val factor: Double) : Weighting by base {
     override fun calcEdgeWeight(edgeState: EdgeIteratorState, reverse: Boolean): Double {
-        val w = base.calcEdgeWeight(edgeState, reverse)
-        return if (edges.get(edgeState.edge)) w * factor else w
+        var w = base.calcEdgeWeight(edgeState, reverse)
+        val e = edgeState.edge
+        for (layer in layers) if (layer.get(e)) w *= factor
+        return w
     }
 }
 
@@ -22,10 +25,10 @@ class PenaltyWeighting(private val base: Weighting, private val edges: BitSet, p
 object AltPenalties {
     const val HINT = "alt_penalty_id"
     const val FACTOR_HINT = "alt_penalty_factor"
-    private val sets = ConcurrentHashMap<Int, BitSet>()
+    private val sets = ConcurrentHashMap<Int, List<BitSet>>()
     private val ids = AtomicInteger()
 
-    fun register(edges: BitSet): Int = ids.incrementAndGet().also { sets[it] = edges }
-    fun get(id: Int): BitSet? = sets[id]
+    fun register(layers: List<BitSet>): Int = ids.incrementAndGet().also { sets[it] = layers }
+    fun get(id: Int): List<BitSet>? = sets[id]
     fun release(id: Int) { sets.remove(id) }
 }

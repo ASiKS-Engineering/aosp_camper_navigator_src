@@ -72,7 +72,7 @@ object PackRouting {
             )
             // alternative routes: the edges of earlier routes cost more
             val penalised = AltPenalties.get(hints.getInt(AltPenalties.HINT, -1))
-            if (penalised == null) base else PenaltyWeighting(base, penalised, hints.getDouble(AltPenalties.FACTOR_HINT, 1.5))
+            if (penalised == null) base else PenaltyWeighting(base, penalised, hints.getDouble(AltPenalties.FACTOR_HINT, 1.2))
         }
     }
 

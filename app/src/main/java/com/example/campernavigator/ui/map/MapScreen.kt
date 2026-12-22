@@ -55,6 +55,8 @@ import androidx.compose.material.icons.automirrored.filled.MenuOpen
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.border
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.CheckCircle
@@ -151,6 +153,15 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -336,6 +347,9 @@ fun MapScreen(
     // Constants for route layers
     val FULL_ROUTE_SOURCE_ID = "full-route-source"
     val FULL_ROUTE_LAYER_ID = "full-route-layer"
+    // Alternatives in the choice before the start, grey under the selected route; feature property "index".
+    val ALT_ROUTE_SOURCE_ID = "alt-route-source"
+    val ALT_ROUTE_LAYER_ID = "alt-route-layer"
     val TRAVELED_PATH_SOURCE_ID = "traveled-path-source"
     val TRAVELED_PATH_LAYER_ID = "traveled-path-layer"
     // The traveled line is split in a long "committed" part, rewritten only when the vehicle passes
@@ -481,6 +495,18 @@ fun MapScreen(
             } else {
                 style.addLayer(layer)
             }
+        }
+
+        if (style.getSource(ALT_ROUTE_SOURCE_ID) == null) {
+            style.addSource(GeoJsonSource(ALT_ROUTE_SOURCE_ID))
+            val layer = LineLayer(ALT_ROUTE_LAYER_ID, ALT_ROUTE_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color(0xFF8A9199).toArgb()),
+                PropertyFactory.lineWidth(8f),
+                PropertyFactory.lineOpacity(0.9f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+            style.addLayerBelow(layer, FULL_ROUTE_LAYER_ID)
         }
 
         if (style.getSource(TRAVELED_PATH_SOURCE_ID) == null) {
@@ -860,6 +886,8 @@ fun MapScreen(
     // Camera states for transitions
     var wasNavigating by remember { mutableStateOf(false) }
     var lastZoomedRoute by remember { mutableStateOf<com.example.campernavigator.service.Route?>(null) }
+    // Number of routes in the choice at the last overview zoom: new alternatives zoom out to show them.
+    var lastZoomedCount by remember { mutableStateOf(0) }
     var isWaitingForFirstFixAfterStop by remember { mutableStateOf(false) }
 
     LaunchedEffect(isWaitingForFirstFixAfterStop, uiState.snappedLocation) {
@@ -896,6 +924,18 @@ fun MapScreen(
                         
                         // Der Stil wird vom LaunchedEffect (Key: mapInstance) gesetzt, auch offline.
                         map.addOnMapClickListener { point ->
+                            // A tap on an alternative's line selects it (instead of routing to the tapped point).
+                            if (!uiState.isNavigating && uiState.routeChoices.size > 1) {
+                                val px = map.projection.toScreenLocation(point)
+                                val r = 24f * context.resources.displayMetrics.density
+                                val hit = map.queryRenderedFeatures(android.graphics.RectF(px.x - r, px.y - r, px.x + r, px.y + r), ALT_ROUTE_LAYER_ID)
+                                    .mapNotNull { it.getNumberProperty("index")?.toInt() }
+                                    .minOrNull()   // lines on top of each other: the better route
+                                if (hit != null) {
+                                    viewModel.selectRoute(hit)
+                                    return@addOnMapClickListener true
+                                }
+                            }
                             // Klick nur verarbeiten, wenn Karte bereit ist UND wir reale Koordinaten haben
                             if (uiState.isMapReady && point.latitude > -1.0) {
                                 if (!uiState.isNavigating) {
@@ -1256,8 +1296,11 @@ fun MapScreen(
             }
         }
 
+        // The route choice covers the right side before the start: speed limit and location button make way.
+        val routeChoiceShown = uiState.routeChoices.isNotEmpty() && !uiState.isNavigating
+
         // Right Action Column
-        if (uiState.navigationUiMode == NavigationUiMode.FULLSCREEN) {
+        if (uiState.navigationUiMode == NavigationUiMode.FULLSCREEN && !routeChoiceShown) {
             Column(
                 modifier = Modifier
                     .padding(bottom = 60.dp, end = 16.dp)
@@ -1299,7 +1342,7 @@ fun MapScreen(
     }
 
         // Speed limit also on the home screen (the right action column exists only in FULLSCREEN)
-        if (uiState.navigationUiMode == NavigationUiMode.HOME) {
+        if (uiState.navigationUiMode == NavigationUiMode.HOME && !routeChoiceShown) {
             Box(
                 modifier = Modifier
                     .padding(bottom = 60.dp, end = 16.dp)
@@ -1393,11 +1436,22 @@ fun MapScreen(
             modifier = Modifier.align(Alignment.TopEnd).padding(top = 16.dp, end = 16.dp)
         ) {
             uiState.currentRoute?.let { route ->
-                RouteSummaryCard(
-                    route = route, 
-                    onClear = { viewModel.clearRoute() },
-                    onStart = { viewModel.startNavigation() }
-                )
+                if (uiState.routeChoices.isNotEmpty()) {
+                    RouteChoicePanel(
+                        choices = uiState.routeChoices,
+                        selected = uiState.selectedRouteIndex,
+                        searching = uiState.isSearchingAlternatives,
+                        onSelect = { viewModel.selectRoute(it) },
+                        onClear = { viewModel.clearRoute() },
+                        onStart = { viewModel.startNavigation() },
+                    )
+                } else {
+                    RouteSummaryCard(
+                        route = route,
+                        onClear = { viewModel.clearRoute() },
+                        onStart = { viewModel.startNavigation() }
+                    )
+                }
             }
         }
         
@@ -2459,7 +2513,7 @@ fun MapScreen(
     }
 
     // --- STATIC MAP CONTENT (Markers, Full Route) ---
-    LaunchedEffect(uiState.currentRoute, uiState.startPoint, uiState.destinationPoint, styleUpdateTrigger, mapInstance) {
+    LaunchedEffect(uiState.currentRoute, uiState.routeChoices, uiState.startPoint, uiState.destinationPoint, styleUpdateTrigger, mapInstance) {
         val map = mapInstance ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
         // Note: We no longer check style.isFullyLoaded since local styles
@@ -2496,6 +2550,12 @@ fun MapScreen(
             if (source != null) {
                 val points = route.points.map { Point.fromLngLat(it.longitude, it.latitude) }
                 source.setGeoJson(FeatureCollection.fromFeature(Feature.fromGeometry(LineString.fromLngLats(points))))
+                // the other routes of the choice, grey below
+                val alternatives = uiState.routeChoices.withIndex().filter { it.value.route !== route }.map { (i, c) ->
+                    Feature.fromGeometry(LineString.fromLngLats(c.route.points.map { Point.fromLngLat(it.longitude, it.latitude) }))
+                        .also { it.addNumberProperty("index", i) }
+                }
+                style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(alternatives))
                 android.util.Log.i("MapScreen", "GeoJsonSource successfully updated.")
             } else {
                 android.util.Log.e("MapScreen", "CRITICAL: GeoJsonSource could not be created.")
@@ -2510,6 +2570,7 @@ fun MapScreen(
             android.util.Log.d("MapScreen", "No route present, clearing overlays.")
             // Clear route
             style.getSourceAs<GeoJsonSource>(FULL_ROUTE_SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+            style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
             style.getSourceAs<GeoJsonSource>(TRAVELED_PATH_SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
             style.getSourceAs<GeoJsonSource>(TRAVELED_TAIL_SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
             committedTraveledIdx[0] = -1
@@ -2600,7 +2661,7 @@ fun MapScreen(
     }
 
     // CENTRAL LOGIC: Camera tracking & mode switching (navigation, overview, free driving)
-    LaunchedEffect(uiState.isNavigating, uiState.isNorthUp, uiState.currentRoute, mapInstance) {
+    LaunchedEffect(uiState.isNavigating, uiState.isNorthUp, uiState.currentRoute, uiState.routeChoices.size, mapInstance) {
         val map = mapInstance ?: return@LaunchedEffect
         val style = map.style
         if (style == null || !style.isFullyLoaded) return@LaunchedEffect
@@ -2620,7 +2681,11 @@ fun MapScreen(
                 // CASE 2: Route overview (route preview)
                 // We only perform zoom if route is NEW or we just came from navigation.
                 // We also check distance change if route was only slightly corrected.
-                val isNewRoute = route != lastZoomedRoute || route.distance != lastZoomedRoute?.distance
+                // Selecting another route of the choice does not move the camera; a new recommended route or new
+                // alternatives do.
+                val overviewRoute = uiState.routeChoices.firstOrNull()?.route ?: route
+                val overviewCount = uiState.routeChoices.size
+                val isNewRoute = overviewRoute !== lastZoomedRoute || overviewCount != lastZoomedCount
                 
                 if (isNewRoute || wasNavigating) {
                     android.util.Log.d("MapScreen", "Route overview active (New: $isNewRoute, WasNav: $wasNavigating) -> Zoom")
@@ -2632,7 +2697,7 @@ fun MapScreen(
                     isSystemMovingCamera = true
                     overviewPaddingActive[0] = true
 
-                    val routePoints = route.points
+                    val routePoints = if (uiState.routeChoices.isEmpty()) route.points else uiState.routeChoices.flatMap { it.route.points }
                     resetTrackingJob[0]?.cancel()
                     resetTrackingJob[0] = cameraScope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
@@ -2682,7 +2747,8 @@ fun MapScreen(
                             isSystemMovingCamera = false
                         }
                     }
-                    lastZoomedRoute = route 
+                    lastZoomedRoute = overviewRoute
+                    lastZoomedCount = overviewCount
                 }
             } else {
                 // FALL 3: Freies Fahren (keine Route, keine Navigation)
@@ -3532,6 +3598,159 @@ fun DestinationItem(
             }
         }
     )
+}
+
+/**
+ * The choice of routes before the start: the recommended route and its alternatives (title, time, difference, features).
+ * Touch or rotary: moving the focus onto a route selects it (the map shows it), the button starts the guidance.
+ */
+@Composable
+fun RouteChoicePanel(
+    choices: List<com.example.campernavigator.service.RouteChoice>,
+    selected: Int,
+    searching: Boolean,
+    onSelect: (Int) -> Unit,
+    onClear: () -> Unit,
+    onStart: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.width(340.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Black.copy(alpha = 0.8f),
+        tonalElevation = 8.dp
+    ) {
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Routen", style = MaterialTheme.typography.titleMedium, color = Color.White, modifier = Modifier.weight(1f))
+                if (searching) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White.copy(alpha = 0.7f))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Suche Alternativen", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.6f))
+                }
+                IconButton(onClick = onClear) {
+                    Icon(Icons.Default.Close, contentDescription = "Route löschen", tint = Color.White.copy(alpha = 0.7f))
+                }
+            }
+            // The rotary controller starts at the selected route (instead of going through the whole screen first).
+            val selectedFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { selectedFocus.requestFocus() } }
+            choices.forEachIndexed { i, choice ->
+                RouteChoiceRow(
+                    choice, isSelected = i == selected, onSelect = { onSelect(i) },
+                    modifier = if (i == selected) Modifier.focusRequester(selectedFocus) else Modifier,
+                )
+            }
+            var startFocused by remember { mutableStateOf(false) }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .height(52.dp)
+                    .border(BorderStroke(2.dp, if (startFocused) Color.White else Color.Transparent), RoundedCornerShape(8.dp))
+                    .onFocusChanged { startFocused = it.isFocused }
+                    .rotaryClickable(onStart),
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primary
+            ) {
+                val onPrimary = MaterialTheme.colorScheme.onPrimary
+                Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Navigation, contentDescription = null, tint = onPrimary, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Zielführung starten", style = MaterialTheme.typography.titleSmall, color = onPrimary)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Clickable that is focusable in touch mode too (Modifier.clickable is not): the panel can take the focus when it
+ * appears. Tap by touch; the rotary press arrives as DPAD_CENTER in the focused window (accessibility click as well).
+ */
+private fun Modifier.rotaryClickable(onClick: () -> Unit): Modifier = this
+    .semantics { onClick { onClick(); true } }
+    .onKeyEvent { e ->
+        val press = e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter
+        if (press && e.type == KeyEventType.KeyUp) onClick()
+        press
+    }
+    .focusable()
+    .pointerInput(onClick) { detectTapGestures { onClick() } }
+
+@Composable
+private fun RouteChoiceRow(
+    choice: com.example.campernavigator.service.RouteChoice,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val accent = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .background(
+                if (isSelected) accent.copy(alpha = 0.22f) else Color.Transparent,
+                RoundedCornerShape(8.dp)
+            )
+            .border(
+                BorderStroke(2.dp, if (focused) Color.White else Color.Transparent),
+                RoundedCornerShape(8.dp)
+            )
+            // rotary/D-pad: the focused route is the selected one
+            .onFocusChanged { state ->
+                focused = state.isFocused
+                if (state.isFocused) onSelect()
+            }
+            .rotaryClickable(onSelect)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(40.dp)
+                .background(if (isSelected) accent else Color(0xFF8A9199), RoundedCornerShape(2.dp))
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    choice.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    com.example.campernavigator.service.RouteLabels.formatDuration(choice.route.time),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White
+                )
+            }
+            val sub = listOf(choice.subtitle, "${(choice.route.distance / 1000).toInt()} km").filter { it.isNotEmpty() }
+            Text(
+                if (choice.recommended) sub.joinToString(" · ") else choice.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.75f),
+                maxLines = 1
+            )
+            if (choice.features.isNotEmpty()) {
+                Text(
+                    choice.features.joinToString(" · ") { it.text },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.55f),
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }
 
 @Composable
