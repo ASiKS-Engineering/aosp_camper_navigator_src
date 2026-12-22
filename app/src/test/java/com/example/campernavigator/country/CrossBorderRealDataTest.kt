@@ -5,6 +5,7 @@ import com.example.campernavigator.service.PackRouting
 import com.example.campernavigator.service.Route
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.maplibre.android.geometry.LatLng
@@ -41,6 +42,8 @@ class CrossBorderRealDataTest {
     fun routesAcrossCountries() {
         val dir = env("CAMPER_TEST_COUNTRIES")
         assumeTrue(dir != null)
+        // optional: CAMPER_TEST_OUT=<file> gets the output (gradle keeps test stdout in its reports only)
+        env("CAMPER_TEST_OUT")?.let { System.setOut(java.io.PrintStream(java.io.FileOutputStream(it), true, "UTF-8")) }
         val packs = File(dir!!).listFiles { f -> File(f, "manifest.json").isFile }!!.sortedBy { it.name }.map {
             CountryPack(it, JSONObject(File(it, "manifest.json").readText()))
         }
@@ -100,6 +103,34 @@ class CrossBorderRealDataTest {
             graphs.values.forEach { it.hopper.close() }
         }
         assertTrue(failures.joinToString("; "), failures.isEmpty())
+    }
+
+    /** Without a route within the no-route time limit the search ends with a readable error instead of going on. */
+    @Test
+    fun givesUpWithoutRoute() {
+        val dir = env("CAMPER_TEST_COUNTRIES")
+        assumeTrue(dir != null)
+        val packs = File(dir!!).listFiles { f -> File(f, "manifest.json").isFile }!!.sortedBy { it.name }.map {
+            CountryPack(it, JSONObject(File(it, "manifest.json").readText()))
+        }
+        assumeTrue(packs.any { it.code == "DE" } && packs.any { it.code == "HR" })
+        val vehicle = PackRouting.dimensionModel(3.2, 2.3, 7.0, 3.5)
+        val graphs = packs.associate { p ->
+            val model = PackRouting.effectiveModel(PackRouting.loadModel(p.modelFile), vehicle, false)
+            p.code to CountryGraph(p, PackRouting.load(p.graphDir, model, useLandmarks = true) {})
+        }
+        try {
+            // no time at all: the search stops before the first candidate (DE→HR has no single-graph route)
+            val router = CrossBorderRouter(graphs, BorderOverlay(packs), noRouteTimeoutMs = 0)
+            try {
+                router.solve(places.getValue("Muenchen"), places.getValue("Split"), hasTrailer = false)
+                fail("no NoRouteException")
+            } catch (e: CrossBorderRouter.NoRouteException) {
+                assertTrue(e.message!!, e.message!!.startsWith("Keine Route gefunden"))
+            }
+        } finally {
+            graphs.values.forEach { it.hopper.close() }
+        }
     }
 
     private fun build(graphs: Map<String, CountryGraph>, plan: Plan): Route {

@@ -8,7 +8,11 @@ import com.graphhopper.routing.weighting.Weighting
 import com.graphhopper.util.PMap
 import org.maplibre.android.geometry.LatLng
 import java.util.PriorityQueue
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A loaded country pack: its graph and the queries the router needs on it. */
 class CountryGraph(val pack: CountryPack, val hopper: GraphHopper) {
@@ -43,10 +47,13 @@ class CountryGraph(val pack: CountryPack, val hopper: GraphHopper) {
         }
     }
 
-    /** Weight, time and distance of the best route, without geometry; null if there is none. */
-    fun leg(from: LatLng, to: LatLng, hasTrailer: Boolean): LegCost? {
+    /** Weight, time and distance of the best route, without geometry; null if there is none ([onError] gets the reason). */
+    fun leg(from: LatLng, to: LatLng, hasTrailer: Boolean, onError: (String) -> Unit = {}): LegCost? {
         val resp = hopper.route(GraphHopperRoutingService.newRequest(hopper, listOf(from, to), hasTrailer, full = false))
-        if (resp.hasErrors()) return null
+        if (resp.hasErrors()) {
+            onError(resp.errors.joinToString("; ") { it.message ?: it.javaClass.simpleName })
+            return null
+        }
         val p = resp.best
         return LegCost(p.routeWeight, p.time, p.distance)
     }
@@ -207,9 +214,14 @@ class BorderOverlay(packs: List<CountryPack>) {
 class CrossBorderRouter(
     private val graphs: Map<String, CountryGraph>,
     private val overlay: BorderOverlay,
+    /** Without any route after this long the search gives up (e.g. destination unreachable with the vehicle). */
+    private val noRouteTimeoutMs: Long = NO_ROUTE_TIMEOUT_MS,
+    /** Upper limit for proving the best route once one is known. */
+    private val maxSearchMs: Long = MAX_SEARCH_MS,
     private val log: (String) -> Unit = {},
 ) {
     class OutsideException(message: String) : Exception(message)
+    class NoRouteException(message: String) : Exception(message)
 
     /** Country whose area contains the point (falls back to a graph whose buffer contains it). */
     fun homeOf(p: LatLng): CountryGraph? =
@@ -224,8 +236,18 @@ class CrossBorderRouter(
         isActive: () -> Boolean = { true },
         onPlan: (Plan) -> Unit = {},
     ): Plan? {
+        val solveStart = System.currentTimeMillis()
         var best: Plan? = null
-        var queries = 0
+        val stats = QueryStats()
+        /** One exact leg query, timed; failures are logged (the first few) and counted per kind. Thread-safe. */
+        fun query(kind: String, g: CountryGraph, from: LatLng, to: LatLng): LegCost? {
+            val t = System.nanoTime()
+            var error: String? = null
+            val cost = g.leg(from, to, hasTrailer) { error = it }
+            val logIt = stats.add(kind, (System.nanoTime() - t) / 1_000_000, cost != null)
+            if (logIt) log("CrossBorderRouter: $kind leg in ${g.code} failed (${fmt(from)} → ${fmt(to)}): $error")
+            return cost
+        }
         fun offer(p: Plan) {
             if (best == null || p.cost.weight < best!!.cost.weight) {
                 best = p
@@ -245,10 +267,11 @@ class CrossBorderRouter(
         // 1. single graphs (home country first: its result is the first one shown)
         val homeA = homeOf(a)?.code?.takeIf { it in nodeA } ?: nodeA.keys.first()
         val homeB = homeOf(b)?.code?.takeIf { it in nodeB } ?: nodeB.keys.first()
+        log("CrossBorderRouter: solve ${fmt(a)} → ${fmt(b)} ($homeA→$homeB, trailer=$hasTrailer)")
         val singles = nodeA.keys.filter { it in nodeB }.sortedBy { if (it == homeA) 0 else if (it == homeB) 1 else 2 }
         for (c in singles) {
             if (!isActive()) return best
-            val cost = graphs.getValue(c).leg(a, b, hasTrailer); queries++
+            val cost = query("single", graphs.getValue(c), a, b)
             if (cost != null) offer(Plan(listOf(PlanLeg(c, a, b)), cost))
         }
 
@@ -289,53 +312,166 @@ class CrossBorderRouter(
             if (i > 0) candidates.add(0, candidates.removeAt(i))
         }
 
-        val startCost = HashMap<Int, LegCost?>()
-        val endCost = HashMap<Int, LegCost?>()
-        val transitCost = HashMap<Triple<String, Int, Int>, LegCost?>()
-        for ((index, cand) in candidates.withIndex()) {
-            if (!isActive()) break
-            val bestW = best?.cost?.weight ?: Double.MAX_VALUE
-            if (cand.lb >= bestW) {
-                if (index == 0) continue   // the seed may be out of order
-                break
+        // Exact leg costs; a Leg holds null for "no route". Filled in parallel, read by the (sequential) bound check.
+        val startCost = ConcurrentHashMap<Int, Leg>()
+        val endCost = ConcurrentHashMap<Int, Leg>()
+        val transitCost = ConcurrentHashMap<Triple<String, Int, Int>, Leg>()
+        fun transitKeys(cand: Candidate) = cand.chain.countries.indices.map { k ->
+            Triple(cand.chain.countries[k], cand.chain.gates[k].id, cand.chain.gates[k + 1].id)
+        }
+        val gateById = overlay.gates.associateBy { it.id }
+
+        /** Runs [tasks] on up to [PARALLELISM] threads and waits for all of them. */
+        fun runAll(tasks: List<Callable<Unit>>) {
+            if (tasks.size == 1) tasks[0].call()
+            else if (tasks.isNotEmpty()) executor.invokeAll(tasks).forEach { it.get() }
+        }
+
+        /** Start and end legs of [batch] that are not known yet. */
+        fun prefetchEnds(batch: List<Candidate>) {
+            val tasks = ArrayList<Callable<Unit>>()
+            val starts = HashSet<Int>()
+            val ends = HashSet<Int>()
+            for (cand in batch) {
+                if (!startCost.containsKey(cand.start.id) && starts.add(cand.start.id)) tasks.add(Callable {
+                    startCost[cand.start.id] = Leg(query("start", ga, a, cand.start.point))
+                })
+                if (!endCost.containsKey(cand.end.id) && ends.add(cand.end.id)) tasks.add(Callable {
+                    endCost[cand.end.id] = Leg(query("end", gb, cand.end.point, b))
+                })
             }
-            val sc = startCost.cached(cand.start.id) { queries++; ga.leg(a, cand.start.point, hasTrailer) } ?: continue
-            if (sc.weight + cand.chain.weight + lbEnd.getValue(cand.end.id) >= bestW) continue
-            val ec = endCost.cached(cand.end.id) { queries++; gb.leg(cand.end.point, b, hasTrailer) } ?: continue
-            if (sc.weight + cand.chain.weight + ec.weight >= bestW) continue
-            // exact transit legs (vehicle model may block or slow what the matrix assumed)
+            runAll(tasks)
+        }
+
+        /** Transit legs of [cands] that are not known yet. */
+        fun prefetchTransits(cands: List<Candidate>) {
+            val tasks = ArrayList<Callable<Unit>>()
+            val seen = HashSet<Triple<String, Int, Int>>()
+            for (cand in cands) for (key in transitKeys(cand)) {
+                if (transitCost.containsKey(key) || !seen.add(key)) continue
+                tasks.add(Callable {
+                    val g = graphs[key.first]
+                    transitCost[key] = Leg(g?.let { query("transit", it, gateById.getValue(key.second).point, gateById.getValue(key.third).point) })
+                })
+            }
+            runAll(tasks)
+        }
+
+        /** Exact start + end cost plus the transit lower bound; MAX_VALUE if a leg has no route. */
+        fun boundWithEnds(cand: Candidate): Double {
+            val sc = startCost[cand.start.id]?.cost ?: return Double.MAX_VALUE
+            val ec = endCost[cand.end.id]?.cost ?: return Double.MAX_VALUE
+            return sc.weight + cand.chain.weight + ec.weight
+        }
+
+        /** Exact evaluation of one candidate from the computed legs; offers the plan if it beats the best. */
+        fun evaluate(cand: Candidate) {
+            val bestW = best?.cost?.weight ?: Double.MAX_VALUE
+            val sc = startCost[cand.start.id]?.cost ?: return
+            val ec = endCost[cand.end.id]?.cost ?: return
             var total = sc + ec
+            if (total.weight + cand.chain.weight >= bestW) return
             val legs = ArrayList<PlanLeg>()
             legs.add(PlanLeg(homeA, a, cand.start.point, null, cand.start))
-            var ok = true
-            for (k in cand.chain.countries.indices) {
-                val c = cand.chain.countries[k]
-                val u = cand.chain.gates[k]
-                val v = cand.chain.gates[k + 1]
-                val tc = transitCost.cached(Triple(c, u.id, v.id)) {
-                    queries++
-                    graphs[c]?.leg(u.point, v.point, hasTrailer)
-                }
-                if (tc == null) { ok = false; break }
+            // exact transit legs (vehicle model may block or slow what the matrix assumed)
+            for ((k, key) in transitKeys(cand).withIndex()) {
+                val tc = transitCost[key]?.cost ?: return
                 total += tc
-                legs.add(PlanLeg(c, u.point, v.point, u, v))
-                if (total.weight >= bestW) { ok = false; break }
+                if (total.weight >= bestW) return
+                legs.add(PlanLeg(key.first, cand.chain.gates[k].point, cand.chain.gates[k + 1].point, cand.chain.gates[k], cand.chain.gates[k + 1]))
             }
-            if (!ok) continue
             legs.add(PlanLeg(homeB, cand.end.point, b, cand.end, null))
             offer(Plan(legs, total))
         }
-        log("CrossBorderRouter: $homeA→$homeB ${candidates.size} candidates, $queries queries, best ${best?.description}")
+
+        // Branch and bound in lower-bound order, in batches: the batch's missing legs are computed in parallel (ends
+        // first, then the transit legs of the candidates still in the race), then its candidates are evaluated in
+        // order. A candidate whose bound cannot beat the best route ends the search.
+        var index = 0
+        var stopReason: String? = null
+        search@ while (index < candidates.size) {
+            if (!isActive()) { stopReason = "cancelled"; break }
+            val elapsed = System.currentTimeMillis() - solveStart
+            if (best == null && elapsed > noRouteTimeoutMs) { stopReason = "no route after $elapsed ms"; break }
+            if (elapsed > maxSearchMs) { stopReason = "time limit after $elapsed ms"; break }
+            val bestW = best?.cost?.weight ?: Double.MAX_VALUE
+            val batch = ArrayList<Candidate>()
+            var end = index
+            // the first batch is the most promising candidate alone: the first route comes as fast as possible
+            val batchSize = if (best == null && index == 0) 1 else BATCH_SIZE
+            while (end < candidates.size && batch.size < batchSize) {
+                val cand = candidates[end]
+                if (cand.lb >= bestW && end != 0) break   // the seed (index 0) may be out of order
+                // known legs that already rule the candidate out need no new queries
+                val sc = startCost[cand.start.id]
+                val ec = endCost[cand.end.id]
+                val hopeless = (sc != null && (sc.cost == null || sc.cost.weight + cand.chain.weight + lbEnd.getValue(cand.end.id) >= bestW)) ||
+                    (ec != null && ec.cost == null)
+                if (!hopeless) batch.add(cand)
+                end++
+            }
+            if (end == index) break   // next candidate's bound is no better than the best route
+            // 1. start/end legs in parallel; 2. transit legs only where the exact ends still leave a chance
+            prefetchEnds(batch)
+            val bestNow = best?.cost?.weight ?: Double.MAX_VALUE
+            val promising = batch.filter { boundWithEnds(it) < bestNow }
+            prefetchTransits(promising)
+            for (cand in promising) evaluate(cand)
+            index = end
+        }
+        if (stopReason != null) log("CrossBorderRouter: search stopped ($stopReason)")
+        if (best == null && stopReason?.startsWith("no route") == true) {
+            throw NoRouteException("Keine Route gefunden: Die Suche wurde nach ${noRouteTimeoutMs / 1000} s ohne Ergebnis " +
+                "abgebrochen. Möglicherweise ist das Ziel mit den Fahrzeugmaßen nicht erreichbar.")
+        }
+        log("CrossBorderRouter: $homeA→$homeB ${candidates.size} candidates, ${stats.total} queries ($stats) in " +
+            "${System.currentTimeMillis() - solveStart} ms, best ${best?.description}")
         return best
     }
 
-    /** Like getOrPut, but also remembers "no route" (null). */
-    private inline fun <K> HashMap<K, LegCost?>.cached(key: K, compute: () -> LegCost?): LegCost? =
-        if (containsKey(key)) get(key) else compute().also { put(key, it) }
+    /** An exact leg cost; [cost] null means there is no route for the leg. */
+    private class Leg(val cost: LegCost?)
+
+    /** Query count, failures and time per kind (single/start/transit/end), for the log. Thread-safe. */
+    private class QueryStats {
+        private val count = LinkedHashMap<String, IntArray>()   // kind -> [queries, failed, ms]
+        private var failures = 0
+        var total = 0
+            private set
+        /** Records a query; true if it failed and is among the first [MAX_LOGGED_FAILURES] failures (to be logged). */
+        @Synchronized fun add(kind: String, ms: Long, ok: Boolean): Boolean {
+            val c = count.getOrPut(kind) { IntArray(3) }
+            c[0]++; c[2] += ms.toInt(); total++
+            if (ok) return false
+            c[1]++; failures++
+            return failures <= MAX_LOGGED_FAILURES
+        }
+        @Synchronized override fun toString() =
+            count.entries.joinToString(", ") { (k, c) -> "$k ${c[0]}/${c[1]} failed/${c[2]} ms" }
+    }
+
+    private fun fmt(p: LatLng) = "%.5f,%.5f".format(java.util.Locale.ROOT, p.latitude, p.longitude)
+
 
     companion object {
         /** Within one country, routes shorter than this are not checked for a way through a neighbour. */
         const val MIN_DETOUR_CHECK_M = 30_000.0
+        private const val MAX_LOGGED_FAILURES = 12
+        /** Leg queries run in parallel on this many threads (the Pi 5 has 4 cores). */
+        val PARALLELISM = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        /** Candidates per batch: enough legs to keep all threads busy, few enough to waste little on pruned ones. */
+        val BATCH_SIZE = 2 * PARALLELISM
+        /** Without any route after this long the search gives up (e.g. destination unreachable with the vehicle). */
+        const val NO_ROUTE_TIMEOUT_MS = 60_000L
+        /** Upper limit for proving the best route once one is known. */
+        const val MAX_SEARCH_MS = 120_000L
+
+        private val executor: ExecutorService by lazy {
+            val n = AtomicInteger()
+            Executors.newFixedThreadPool(PARALLELISM) { r ->
+                Thread(r, "CrossBorderLeg-${n.incrementAndGet()}").apply { isDaemon = true }
+            }
+        }
 
         fun distanceM(a: LatLng, b: LatLng): Double {
             val r = 6371e3

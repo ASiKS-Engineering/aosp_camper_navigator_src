@@ -183,6 +183,8 @@ class MapImportWorker(
             if (tempZip.exists()) tempZip.delete()
             Result.success(workDataOf(KEY_DISCOVERED_ID to pack.code))
         } catch (e: Exception) {
+            // A copy with a bad entry must not be resumed: the next import reads the medium again.
+            if (e is ZipUtil.CorruptEntryException) tempZip.delete()
             FileLogger.log("IMPORT ERROR: ${e.message}", "ERROR")
             Result.failure(workDataOf(KEY_ERROR_MESSAGE to (e.message ?: "Unbekannter Fehler")))
         } finally {
