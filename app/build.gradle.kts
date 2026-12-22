@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.campernavigator"
         minSdk = 26 // Erforderlich für GraphHopper 11.0 (Android 8.0+)
         targetSdk = 34 // Android 14 Stable
-        versionCode = 28
-        versionName = "2.1.0"
+        versionCode = 29
+        versionName = "2.1.1"
 
         multiDexEnabled = true
 

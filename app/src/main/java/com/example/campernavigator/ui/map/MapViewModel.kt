@@ -859,17 +859,74 @@ class MapViewModel(
         _uiState.update { it.copy(currentRoute = null, destinationPoint = null, waypoints = emptyList(), isNavigating = false, isGuidanceActive = false) }
     }
     fun startNavigation() {
-        if (_uiState.value.currentRoute == null) return
+        val route = _uiState.value.currentRoute ?: return
         // the selected route is driven; the choice is over
         cancelAlternatives()
         lastSpokenInstructionIndex = -1
         wasCurrentInstructionSpoken = false
         lastRoutePointIndex = 0
-        _uiState.update { it.copy(isNavigating = true, isGuidanceActive = true) }
+        offRoute.reset()
+        offRouteAnchor = _uiState.value.snappedLocation
+        // the whole route until the first position says more (without a fix the display showed 0 min / 0 km)
+        _uiState.update { it.copy(isNavigating = true, isGuidanceActive = true, remainingDistance = route.distance, remainingTime = route.time) }
         if (_uiState.value.isDemoMode) startDemoSimulation()
+        else _uiState.value.snappedLocation?.let { updateRouteProgress(it) }
+    }
+
+    private val offRoute = OffRouteDetector()
+    private var rerouteJob: Job? = null
+    /** Where the guidance started or the last reroute was made; null: the first position becomes it. */
+    private var offRouteAnchor: LatLng? = null
+
+    /** Off the route ([distanceM] beside it, real positions only): a new route from [position] to the destination. */
+    private fun checkOffRoute(position: LatLng, distanceM: Double) {
+        val state = _uiState.value
+        if (!state.isNavigating || simulationJob?.isActive == true || rerouteJob?.isActive == true) return
+        val anchor = offRouteAnchor ?: position.also { offRouteAnchor = it }
+        if (!offRoute.update(distanceM, calculateDistance(anchor, position), System.currentTimeMillis())) return
+        offRouteAnchor = position
+        val destination = state.destinationPoint ?: return
+        val route = state.currentRoute ?: return
+        val waypoints = waypointsAhead(route, state.waypoints)
+        FileLogger.log("MapViewModel: off route (${distanceM.toInt()} m beside it) -> new route, ${waypoints.size} waypoints left")
+        rerouteJob = viewModelScope.launch {
+            _uiState.update { it.copy(isMinorRecalculation = true, routeNotice = "Route wird neu berechnet …") }
+            try {
+                val next = routingService.calculateRoute(position, destination, state.selectedVehicle, state.hasTrailer, waypoints)
+                if (next != null && _uiState.value.isNavigating) {
+                    lastRoutePointIndex = 0
+                    lastSpokenInstructionIndex = -1
+                    wasCurrentInstructionSpoken = false
+                    _uiState.update { it.copy(currentRoute = next, waypoints = waypoints, routeNotice = "Route neu berechnet") }
+                    updateRouteProgress(_uiState.value.snappedLocation ?: position)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.log("MapViewModel: new route failed: ${e.message}", "WARN")
+                _uiState.update { it.copy(routeNotice = "Neue Route nicht möglich: ${e.message}") }
+            } finally {
+                _uiState.update { it.copy(isMinorRecalculation = false) }
+                launch {
+                    delay(5000)
+                    _uiState.update { if (it.routeNotice?.startsWith("Route ") == true || it.routeNotice?.startsWith("Neue Route") == true) it.copy(routeNotice = null) else it }
+                }
+            }
+        }
+    }
+
+    /** Waypoints the vehicle has not passed yet: their closest route point lies ahead of the current position. */
+    private fun waypointsAhead(route: Route, waypoints: List<LatLng>): List<LatLng> {
+        if (waypoints.isEmpty()) return waypoints
+        val points = route.points
+        return waypoints.filter { w ->
+            val closest = points.indices.minByOrNull { calculateDistance(points[it], w) } ?: return@filter true
+            closest >= lastRoutePointIndex
+        }
     }
     fun stopNavigation() {
         cancelAlternatives()
+        rerouteJob?.cancel()
         val wasDemo = _uiState.value.isDemoMode
         stopDemoSimulation()
         lastRoutePointIndex = 0
@@ -1022,6 +1079,7 @@ class MapViewModel(
             if (dist < bestDist) { bestDist = dist; bestSeg = i; bestFraction = fraction }
         }
         lastRoutePointIndex = bestSeg
+        checkOffRoute(position, bestDist)
 
         val a = points[bestSeg]
         val b = points[bestSeg + 1]
