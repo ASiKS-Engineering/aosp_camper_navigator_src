@@ -100,6 +100,44 @@ class AlternativesRealDataTest {
         service.close()
     }
 
+    /** With waypoints: alternatives found the app's way, and every one still drives through all waypoints. */
+    @Test
+    fun alternativesKeepTheWaypoints() = withPacks { snap, out ->
+        val muenchen = LatLng(48.1374, 11.5755)
+        val waypointCases = listOf(
+            Triple("Muenchen>Nuernberg via Ingolstadt", listOf(muenchen, LatLng(48.8000, 11.4200)), LatLng(49.4521, 11.0767)),
+            Triple("Muenchen>Wien via Salzburg", listOf(muenchen, LatLng(47.8095, 13.0550)), LatLng(48.2082, 16.3738)),
+            Triple("Haag>Zaton via Ljubljana", listOf(LatLng(48.14373, 12.09690), LatLng(46.0569, 14.5058)), LatLng(44.23389, 15.16885)),
+            Triple("Salzburg>Graz via Liezen", listOf(LatLng(47.8095, 13.0550), LatLng(47.5667, 14.2333)), LatLng(47.0707, 15.4395)),
+        )
+        val service = CountryRoutingService { snap }
+        val profile = VehicleProfile("Test", VehicleType.CAMPER, 3.22, 2.35, 11.7, 4.4)
+        var withAlternatives = 0
+        runBlocking {
+            for ((name, startAndVia, end) in waypointCases) {
+                val t0 = System.currentTimeMillis()
+                val route = service.calculateRoute(startAndVia[0], end, profile, hasTrailer = false, waypoints = startAndVia.drop(1))!!
+                val t1 = System.currentTimeMillis()
+                val alts = service.alternatives(route)
+                out.println(String.format(Locale.ROOT, "%s: best %.0f min %.0f km in %d ms, %d alternatives in %d ms", name,
+                    route.time / 60000.0, route.distance / 1000, t1 - t0, alts.size, System.currentTimeMillis() - t1))
+                val labels = RouteLabels.describe(route, alts, 4.4)
+                for (c in labels) {
+                    out.println("    | %-26s %-22s %8s %5d km | %s".format(Locale.ROOT, c.title, c.subtitle,
+                        RouteLabels.formatDuration(c.route.time), (c.route.distance / 1000).toInt(), c.features.joinToString(" · ") { it.text }))
+                }
+                for (r in listOf(route) + alts) for (w in startAndVia.drop(1)) {
+                    val d = r.points.minOf { CrossBorderRouter.distanceM(it, w) }
+                    assertTrue("$name: waypoint $w ${d.toInt()} m off the route", d < 1500)
+                }
+                if (alts.isNotEmpty()) withAlternatives++
+            }
+        }
+        service.close()
+        out.println("$withAlternatives of ${waypointCases.size} routes with waypoints with alternatives")
+        assertTrue("$withAlternatives of ${waypointCases.size}", withAlternatives >= waypointCases.size - 1)
+    }
+
     @Test
     fun findsAlternatives() = withPacks { snap, out ->
         val graphs = snap.graphs

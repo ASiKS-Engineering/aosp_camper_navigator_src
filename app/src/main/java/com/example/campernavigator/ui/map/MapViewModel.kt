@@ -796,8 +796,8 @@ class MapViewModel(
             try {
                 val route = routingService.calculateRoute(start, end, _uiState.value.selectedVehicle, _uiState.value.hasTrailer, waypoints)
                 _uiState.update { it.copy(currentRoute = route, isLoading = false, destinationPoint = end, waypoints = waypoints) }
-                // alternatives only for the choice before the start, and not with waypoints
-                if (route != null && waypoints.isEmpty() && !_uiState.value.isNavigating) searchAlternatives(route)
+                // alternatives only for the choice before the start (with waypoints too: they keep them)
+                if (route != null && !_uiState.value.isNavigating) searchAlternatives(route)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -10,11 +10,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Alternatives to a built route (no waypoints), from three sources that run in parallel:
+ * Alternatives to a built route, from three sources that run in parallel:
  *  - penalty: the best route's edges cost [PENALTY_FACTOR] more, routed again; then also the first alternative's;
  *  - crossings: the cross-border search without the best route's border crossings (cross-border routes);
  *  - via points: the longest leg through a major road left and right of it (long legs; fast, each half uses the
  *    vehicle's A* epsilon, where the penalised search over hundreds of kilometres takes ~15 s on the Pi).
+ * With waypoints the route has a part per stretch between them: the penalty rounds route every part again, the
+ * crossings and via points change the part with the longest cross-border stretch or leg and keep the others, so
+ * every alternative still drives through all waypoints.
  * An alternative takes at most [MAX_TIME_FACTOR] times the best route's time and shares at most [MAX_SHARE] of its
  * length with the best route and every alternative taken before it (and they with it).
  */
@@ -31,11 +34,10 @@ class AlternativeRoutes(
 
     /** Up to [MAX_ALTERNATIVES] alternatives to [best], fastest first; [onFound] gets every new selection. */
     fun find(best: RouteBuilder.Built, isActive: () -> Boolean = { true }, onFound: (List<Option>) -> Unit = {}): List<Option> {
-        if (best.parts.size != 1) return emptyList()
+        if (best.parts.isEmpty()) return emptyList()
         val t0 = System.currentTimeMillis()
         val builder = RouteBuilder(snap, best.hasTrailer)
         val bestOption = Option(best, "best")
-        val legs = best.parts[0]
         val bestRepeatedM = RouteOverlap.repeatedM(best.route.points)
         val lock = Any()
         val candidates = ArrayList<Option>()
@@ -80,13 +82,17 @@ class AlternativeRoutes(
             }
         })
         tasks.add(Callable {
-            val gates = legs.mapNotNull { it.gateTo }
-            if (gates.isNotEmpty()) attempt("crossings") {
+            // the part between two waypoints (or the whole route) that crosses borders over the longest distance
+            val p = best.parts.indices.filter { i -> best.parts[i].any { it.gateTo != null } }
+                .maxByOrNull { i -> CrossBorderRouter.distanceM(best.parts[i].first().from, best.parts[i].last().to) }
+            if (p != null) attempt("crossings") {
+                val legs = best.parts[p]
+                val gates = legs.mapNotNull { it.gateTo?.id }.toSet()
                 val router = CrossBorderRouter(snap.graphs, snap.overlay, log = log)
-                router.solve(legs.first().from, legs.last().to, best.hasTrailer, excludeGates = gates.map { it.id }.toSet(),
-                    isActive = { active() })?.let { builder.build(listOf(it.legs)) }
+                router.solve(legs.first().from, legs.last().to, best.hasTrailer, excludeGates = gates,
+                    isActive = { active() })?.let { builder.build(replacePart(best.parts, p, it.legs)) }
             }
-            for (side in intArrayOf(1, -1)) attempt(if (side > 0) "via left" else "via right") { via(builder, legs, side, bestRepeatedM) }
+            for (side in intArrayOf(1, -1)) attempt(if (side > 0) "via left" else "via right") { via(builder, best.parts, side, bestRepeatedM) }
         })
         executor.invokeAll(tasks).forEach { it.get() }
         log("AlternativeRoutes: ${selected.size} alternatives of ${candidates.size} candidates in ${System.currentTimeMillis() - t0} ms: " +
@@ -95,11 +101,13 @@ class AlternativeRoutes(
     }
 
     /**
-     * The longest leg through a point on a major road [VIA_OFFSETS] × its length to one side of its middle; the
-     * next offset if the route would drive to the point and back.
+     * The longest leg of all [parts] through a point on a major road [VIA_OFFSETS] × its length to one side of its
+     * middle; the next offset if the route would drive to the point and back.
      */
-    private fun via(builder: RouteBuilder, legs: List<PlanLeg>, side: Int, bestRepeatedM: Double): RouteBuilder.Built? {
-        val i = legs.indices.maxByOrNull { CrossBorderRouter.distanceM(legs[it].from, legs[it].to) } ?: return null
+    private fun via(builder: RouteBuilder, parts: List<List<PlanLeg>>, side: Int, bestRepeatedM: Double): RouteBuilder.Built? {
+        val (p, i) = parts.indices.flatMap { p -> parts[p].indices.map { p to it } }
+            .maxByOrNull { (p, i) -> CrossBorderRouter.distanceM(parts[p][i].from, parts[p][i].to) } ?: return null
+        val legs = parts[p]
         val leg = legs[i]
         val length = CrossBorderRouter.distanceM(leg.from, leg.to)
         if (length < VIA_MIN_M) return null
@@ -108,7 +116,7 @@ class AlternativeRoutes(
             val v = viaPoint(g, leg.from, leg.to, side * offset * length, builder) ?: continue
             val split = legs.subList(0, i) + PlanLeg(leg.country, leg.from, v, leg.gateFrom, null) +
                 PlanLeg(leg.country, v, leg.to, null, leg.gateTo) + legs.subList(i + 1, legs.size)
-            val built = builder.build(listOf(split))
+            val built = builder.build(replacePart(parts, p, split))
             // a spur to the point and back is no alternative (beyond what the best route drives twice already)
             val spur = RouteOverlap.repeatedM(built.route.points) - bestRepeatedM
             if (spur <= VIA_MAX_SPUR_M) return built
@@ -157,6 +165,9 @@ class AlternativeRoutes(
         if (!snapped.isValid || snapped.queryDistance > VIA_MAX_SNAP_FACTOR * Math.abs(offsetM)) return null
         return LatLng(snapped.snappedPoint.lat, snapped.snappedPoint.lon)
     }
+
+    private fun replacePart(parts: List<List<PlanLeg>>, index: Int, legs: List<PlanLeg>) =
+        parts.mapIndexed { i, part -> if (i == index) legs else part }
 
     private fun fmt(p: LatLng) = "%.4f,%.4f".format(java.util.Locale.ROOT, p.latitude, p.longitude)
 
