@@ -44,4 +44,42 @@ object RouteOverlap {
         }
         return repeated
     }
+
+    /**
+     * Where [next] leaves [prev] when it starts by driving back along [prev]'s end (a spur out to the join and
+     * back): the point the two have in common farthest along [next], and its index in [prev] and in [next].
+     * Gaps up to [maxGapM] (the two graphs' geometry may differ by a vertex) do not end the common stretch. Null if
+     * the stretch driven twice is shorter than [minM].
+     */
+    fun spur(prev: List<LatLng>, next: List<LatLng>, minM: Double = 30.0, maxGapM: Double = 300.0): Triple<LatLng, Int, Int>? {
+        if (prev.size < 2 || next.size < 2) return null
+        // prev's end, back to a few kilometres before the join
+        val tail = HashMap<Long, Int>()
+        var back = 0.0
+        var i = prev.size - 1
+        while (i >= 0 && back <= MAX_SPUR_SEARCH_M) {
+            tail.putIfAbsent(key(prev[i]), i)
+            if (i > 0) back += CrossBorderRouter.distanceM(prev[i - 1], prev[i])
+            i--
+        }
+        var bestJ = -1
+        var gap = 0.0
+        var along = 0.0
+        var alongAtBest = 0.0
+        for (j in 1 until next.size) {
+            val d = CrossBorderRouter.distanceM(next[j - 1], next[j])
+            along += d
+            if (key(next[j]) in tail) { bestJ = j; gap = 0.0; alongAtBest = along } else {
+                gap += d
+                if (gap > maxGapM) break
+            }
+        }
+        if (bestJ < 1 || alongAtBest < minM) return null
+        val pi = tail.getValue(key(next[bestJ]))
+        if (pi <= 0 || bestJ >= next.size - 1) return null   // the whole leg would go: leave it
+        return Triple(next[bestJ], pi, bestJ)
+    }
+
+    /** How far back from a join [spur] looks for the common stretch. */
+    private const val MAX_SPUR_SEARCH_M = 20_000.0
 }

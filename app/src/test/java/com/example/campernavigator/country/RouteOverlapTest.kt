@@ -2,6 +2,7 @@ package com.example.campernavigator.country
 
 import com.example.campernavigator.service.Route
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.maplibre.android.geometry.LatLng
 import java.util.BitSet
@@ -45,5 +46,24 @@ class RouteOverlapTest {
         val third = option(line(47.8, 0, 10), 125, "third")                                                     // limit 2
         val picked = AlternativeRoutes.select(best, listOf(slow, third, south, north2, similar, north))
         assertEquals(listOf("north", "south"), picked.map { it.source })
+    }
+
+    @Test
+    fun spurAtTheJoinIsFound() {
+        // prev drives east along a road to the gate at x=10; next drives back to x=6 and then turns north
+        fun p(x: Int, y: Int = 0) = LatLng(48.0 + y * 0.001, 11.0 + x * 0.001)
+        val prev = (0..10).map { p(it) }
+        val next = (10 downTo 6).map { p(it) } + (1..5).map { p(6, it) }
+        val spur = RouteOverlap.spur(prev, next)!!
+        assertEquals(p(6), spur.first)
+        assertEquals(6, spur.second)
+        assertEquals(4, spur.third)
+        // a vertex only one graph has does not end the common stretch
+        val withExtra = listOf(p(10), LatLng(48.0, 11.0085), p(8), p(7), p(6)) + (1..5).map { p(6, it) }
+        assertEquals(p(6), RouteOverlap.spur(prev, withExtra)!!.first)
+        // a leg that goes on straight has none
+        assertNull(RouteOverlap.spur(prev, (10..20).map { p(it) }))
+        // nor one that turns off right at the gate
+        assertNull(RouteOverlap.spur(prev, (0..5).map { p(10, it) }))
     }
 }
