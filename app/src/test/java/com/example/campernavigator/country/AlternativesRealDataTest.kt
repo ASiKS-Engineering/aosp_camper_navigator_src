@@ -3,6 +3,7 @@ package com.example.campernavigator.country
 import com.example.campernavigator.service.GraphHopperRoutingService
 import com.example.campernavigator.service.PackRouting
 import com.example.campernavigator.service.Route
+import com.example.campernavigator.service.RouteFeature
 import com.example.campernavigator.service.RouteLabels
 import com.graphhopper.json.Statement
 import com.graphhopper.util.CustomModel
@@ -135,6 +136,12 @@ class AlternativesRealDataTest {
                 for (c in labels) {
                     out.println("    | %-26s %-22s %8s %5d km | %s".format(Locale.ROOT, c.title, c.subtitle,
                         RouteLabels.formatDuration(c.route.time), (c.route.distance / 1000).toInt(), c.features.joinToString(" · ") { it.text }))
+                    val heavy = RouteLabels.features(c.route, 4.4)
+                    out.println("    | %-26s %-22s %8s %8s | %s".format(Locale.ROOT, "", "über 3,5 t:", "", "", heavy.joinToString(" · ") { it.text }))
+                    // the German Lkw-Maut on motorways and federal roads is no toll for a motorhome
+                    if (name.startsWith("Muenchen>Nuernberg") || name.startsWith("Haag>Rosenheim")) {
+                        assertTrue("$name: $heavy", heavy.none { it.kind == RouteFeature.Kind.TOLL })
+                    }
                 }
                 if (alts.isNotEmpty()) withAlternatives++
             }

@@ -811,7 +811,7 @@ class MapViewModel(
     /** Shows [best] as the recommended route and adds alternatives as the search finds them. */
     private fun searchAlternatives(best: Route) {
         alternativesJob?.cancel()
-        val initial = RouteChoiceState.of(best)
+        val initial = RouteChoiceState.of(best, _uiState.value.selectedVehicle.weight)
         _uiState.update { it.copy(routeChoices = initial.choices, selectedRouteIndex = initial.selected, isSearchingAlternatives = true) }
         val service = routingService
         alternativesJob = viewModelScope.launch {
@@ -832,7 +832,7 @@ class MapViewModel(
     private fun publishChoices(best: Route, alternatives: List<Route>) {
         _uiState.update { s ->
             if (s.isNavigating) return@update s
-            val next = RouteChoiceState(s.routeChoices, s.selectedRouteIndex).withAlternatives(best, alternatives) ?: return@update s
+            val next = RouteChoiceState(s.routeChoices, s.selectedRouteIndex).withAlternatives(best, alternatives, s.selectedVehicle.weight) ?: return@update s
             s.copy(routeChoices = next.choices, selectedRouteIndex = next.selected, currentRoute = next.selectedRoute)
         }
     }

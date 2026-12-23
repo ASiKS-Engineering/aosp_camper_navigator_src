@@ -10,16 +10,27 @@ import org.maplibre.android.geometry.LatLng
 data class RouteAttributes(
     val refKm: Map<String, Double> = emptyMap(),
     val nameKm: Map<String, Double> = emptyMap(),
-    val tollKm: Double = 0.0,
+    /** Kilometres with toll for all vehicles (toll=ALL) per country code ("" while the country is not known yet). */
+    val tollKm: Map<String, Double> = emptyMap(),
+    /** Kilometres with toll for heavy goods vehicles only (toll=HGV), per country like [tollKm]. */
+    val hgvTollKm: Map<String, Double> = emptyMap(),
     val ferryKm: Double = 0.0,
     val unpavedKm: Double = 0.0,
     val motorwayKm: Double = 0.0,
 ) {
-    /** Road numbers keyed "CC:ref": the A1 in Austria is not the A1 in Croatia ([RouteLabels] shows the ref only). */
-    fun withCountry(country: String) = copy(refKm = refKm.mapKeys { "$country:${it.key}" })
+    /**
+     * Road numbers keyed "CC:ref": the A1 in Austria is not the A1 in Croatia ([RouteLabels] shows the ref only).
+     * The toll kilometres get the country too: what they cost depends on it ([TollSystems]).
+     */
+    fun withCountry(country: String) = copy(
+        refKm = refKm.mapKeys { "$country:${it.key}" },
+        tollKm = tollKm.mapKeys { if (it.key.isEmpty()) country else it.key },
+        hgvTollKm = hgvTollKm.mapKeys { if (it.key.isEmpty()) country else it.key },
+    )
 
     operator fun plus(o: RouteAttributes) = RouteAttributes(
-        refKm = sum(refKm, o.refKm), nameKm = sum(nameKm, o.nameKm), tollKm = tollKm + o.tollKm,
+        refKm = sum(refKm, o.refKm), nameKm = sum(nameKm, o.nameKm),
+        tollKm = sum(tollKm, o.tollKm), hgvTollKm = sum(hgvTollKm, o.hgvTollKm),
         ferryKm = ferryKm + o.ferryKm, unpavedKm = unpavedKm + o.unpavedKm, motorwayKm = motorwayKm + o.motorwayKm,
     )
 
@@ -28,6 +39,8 @@ data class RouteAttributes(
         val DETAILS = listOf("street_ref", "street_name", "toll", "road_environment", "surface", "road_class")
 
         private val UNPAVED = setOf("unpaved", "compacted", "fine_gravel", "gravel", "ground", "dirt", "grass", "sand")
+
+        private fun perCountry(km: Double): Map<String, Double> = if (km > 0) mapOf("" to km) else emptyMap()
 
         private fun sum(a: Map<String, Double>, b: Map<String, Double>): Map<String, Double> =
             if (b.isEmpty()) a else if (a.isEmpty()) b else HashMap(a).also { m -> b.forEach { (k, v) -> m[k] = (m[k] ?: 0.0) + v } }
@@ -58,7 +71,8 @@ data class RouteAttributes(
             return RouteAttributes(
                 refKm = perValue("street_ref", split = true),
                 nameKm = perValue("street_name", split = false),
-                tollKm = kmWhere("toll") { it == "all" },
+                tollKm = perCountry(kmWhere("toll") { it == "all" }),
+                hgvTollKm = perCountry(kmWhere("toll") { it == "hgv" }),
                 ferryKm = kmWhere("road_environment") { it == "ferry" },
                 unpavedKm = kmWhere("surface") { it in UNPAVED },
                 motorwayKm = kmWhere("road_class") { it == "motorway" },

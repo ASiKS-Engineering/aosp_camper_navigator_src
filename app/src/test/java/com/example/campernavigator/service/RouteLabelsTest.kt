@@ -43,9 +43,38 @@ class RouteLabelsTest {
 
     @Test
     fun features() {
-        val r = route(300, 400.0, RouteAttributes(tollKm = 120.4, ferryKm = 3.0, unpavedKm = 0.2, motorwayKm = 300.0),
+        val r = route(300, 400.0, RouteAttributes(tollKm = mapOf("SI" to 120.4), ferryKm = 3.0, unpavedKm = 0.2, motorwayKm = 300.0),
             listOf(BorderCrossing(10, "DE", "AT"), BorderCrossing(12, "AT", "DE"), BorderCrossing(15, "DE", "AT"), BorderCrossing(20, "AT", "SI")))
-        assertEquals(listOf("Maut 120 km", "Fähre", "Autobahn 75 %", "DE → AT → SI"), RouteLabels.features(r).map { it.text })
+        assertEquals(listOf("Maut 120 km", "Fähre", "Autobahn 75 %", "DE → AT → SI"), RouteLabels.features(r, 4.4).map { it.text })
+        assertEquals(listOf("Vignette SI", "Fähre", "Autobahn 75 %", "DE → AT → SI"), RouteLabels.features(r, 3.5).map { it.text })
+    }
+
+    /** Munich > Zaton for a motorhome: German Lkw-Maut never, AT/SI by vignette up to 3.5 t, by distance above. */
+    @Test
+    fun tollDependsOnCountryAndWeight() {
+        val a = RouteAttributes(
+            tollKm = mapOf("AT" to 230.0, "SI" to 160.0, "HR" to 300.0),
+            hgvTollKm = mapOf("DE" to 120.0, "SI" to 2.0),
+        )
+        val order = listOf("DE", "AT", "SI", "HR")
+        val light = TollSystems.summarize(a, 3.5, order)
+        assertEquals(300.0, light.distanceKm, 1e-9)
+        assertEquals(listOf("AT", "SI"), light.vignettes)
+        val heavy = TollSystems.summarize(a, 4.4, order)
+        assertEquals(230.0 + 160.0 + 300.0 + 2.0, heavy.distanceKm, 1e-9)   // no DE Lkw-Maut for motorhomes
+        assertEquals(emptyList<String>(), heavy.vignettes)
+        // a vignette country with a few metres of toll only gives no vignette
+        assertEquals(emptyList<String>(), TollSystems.summarize(RouteAttributes(tollKm = mapOf("AT" to 0.2)), 3.0).vignettes)
+    }
+
+    @Test
+    fun tollKeepsItsCountryThroughStitching() {
+        val leg1 = RouteAttributes(tollKm = mapOf("" to 10.0), hgvTollKm = mapOf("" to 4.0)).withCountry("AT")
+        val leg2 = RouteAttributes(tollKm = mapOf("" to 5.0)).withCountry("SI")
+        val leg3 = RouteAttributes(tollKm = mapOf("" to 1.0)).withCountry("AT")
+        val sum = leg1 + leg2 + leg3
+        assertEquals(mapOf("AT" to 11.0, "SI" to 5.0), sum.tollKm)
+        assertEquals(mapOf("AT" to 4.0), sum.hgvTollKm)
     }
 
     @Test
@@ -63,13 +92,14 @@ class RouteLabelsTest {
         val S = RouteAttributes.Companion::Span
         val a = RouteAttributes.from(pts, mapOf(
             "street_ref" to listOf(S(0, 2, "A 8;E 52"), S(2, 4, "")),
-            "toll" to listOf(S(0, 1, "all"), S(1, 4, "no")),
+            "toll" to listOf(S(0, 1, "all"), S(1, 2, "hgv"), S(2, 4, "no")),
             "surface" to listOf(S(0, 3, "asphalt"), S(3, 4, "gravel")),
             "road_class" to listOf(S(0, 2, "MOTORWAY"), S(2, 4, "primary")),
         ))
         assertEquals(2 * seg, a.refKm.getValue("A 8"), 1e-6)
         assertEquals(2 * seg, a.refKm.getValue("E 52"), 1e-6)
-        assertEquals(seg, a.tollKm, 1e-6)
+        assertEquals(seg, a.tollKm.getValue(""), 1e-6)
+        assertEquals(seg, a.hgvTollKm.getValue(""), 1e-6)
         assertEquals(seg, a.unpavedKm, 1e-6)
         assertEquals(2 * seg, a.motorwayKm, 1e-6)
         assertEquals(2, a.refKm.size)

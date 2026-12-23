@@ -7,7 +7,7 @@ import kotlin.math.roundToLong
 
 /** A property of a route shown in the choice of routes. */
 data class RouteFeature(val kind: Kind, val text: String) {
-    enum class Kind { TOLL, FERRY, UNPAVED, MOTORWAY, COUNTRIES }
+    enum class Kind { TOLL, VIGNETTE, FERRY, UNPAVED, MOTORWAY, COUNTRIES }
 }
 
 /** One route in the choice before the start: the recommended one or an alternative, described against the others. */
@@ -36,14 +36,15 @@ object RouteLabels {
     const val MIN_VIA_SHARE = 0.03
     const val MIN_FEATURE_KM = 0.5
 
-    fun describe(best: Route, alternatives: List<Route>): List<RouteChoice> {
+    /** [weightT]: the vehicle's weight without trailer, which decides what the toll roads cost ([TollSystems]). */
+    fun describe(best: Route, alternatives: List<Route>, weightT: Double = TollSystems.HEAVY_T): List<RouteChoice> {
         val routes = listOf(best) + alternatives
         val used = HashSet<String>()
         return routes.mapIndexed { i, r ->
             // the recommended route by its main road, the alternatives by what sets them apart
             val others = if (i == 0) emptyList() else routes.filterIndexed { j, _ -> j != i }.map { it.attributes }
             val via = viaCandidates(r.attributes, others, r.distance / 1000).map(::display).firstOrNull { used.add(it) }
-            RouteChoice(r, i == 0, via, r.time - best.time, r.distance - best.distance, features(r))
+            RouteChoice(r, i == 0, via, r.time - best.time, r.distance - best.distance, features(r, weightT))
         }
     }
 
@@ -62,16 +63,23 @@ object RouteLabels {
         return emptyList()
     }
 
-    fun features(r: Route): List<RouteFeature> {
+    /**
+     * "Maut 120 km" (paid by distance), "Vignette AT, SI" (up to 3.5 t), ferry, unpaved, motorway share, countries.
+     * [weightT] as in [describe].
+     */
+    fun features(r: Route, weightT: Double = TollSystems.HEAVY_T): List<RouteFeature> {
         val a = r.attributes
         val out = ArrayList<RouteFeature>()
-        if (a.tollKm >= MIN_FEATURE_KM) out.add(RouteFeature(RouteFeature.Kind.TOLL, "Maut ${km(a.tollKm)}"))
+        val countries = countries(r)
+        val toll = TollSystems.summarize(a, weightT, countries, MIN_FEATURE_KM)
+        if (toll.distanceKm >= MIN_FEATURE_KM) out.add(RouteFeature(RouteFeature.Kind.TOLL, "Maut ${km(toll.distanceKm)}"))
+        if (toll.vignettes.isNotEmpty()) out.add(RouteFeature(RouteFeature.Kind.VIGNETTE, "Vignette ${toll.vignettes.joinToString(", ")}"))
         if (a.ferryKm > 0) out.add(RouteFeature(RouteFeature.Kind.FERRY, "Fähre"))
         if (a.unpavedKm >= MIN_FEATURE_KM) out.add(RouteFeature(RouteFeature.Kind.UNPAVED, "Unbefestigt ${km(a.unpavedKm)}"))
         if (r.distance > 0 && a.motorwayKm >= MIN_FEATURE_KM) {
             out.add(RouteFeature(RouteFeature.Kind.MOTORWAY, "Autobahn ${(100 * a.motorwayKm * 1000 / r.distance).roundToInt().coerceIn(1, 100)} %"))
         }
-        countries(r).takeIf { it.size > 1 }?.let { out.add(RouteFeature(RouteFeature.Kind.COUNTRIES, it.joinToString(" → "))) }
+        countries.takeIf { it.size > 1 }?.let { out.add(RouteFeature(RouteFeature.Kind.COUNTRIES, it.joinToString(" → "))) }
         return out
     }
 
@@ -113,9 +121,9 @@ data class RouteChoiceState(val choices: List<RouteChoice>, val selected: Int) {
      * The choice with the alternatives found so far for [best]; the selected route stays selected if it is still
      * among them, else the recommended one is. Null if this choice is not the one for [best] (a newer route replaced it).
      */
-    fun withAlternatives(best: Route, alternatives: List<Route>): RouteChoiceState? {
+    fun withAlternatives(best: Route, alternatives: List<Route>, weightT: Double = TollSystems.HEAVY_T): RouteChoiceState? {
         if (choices.firstOrNull()?.route !== best) return null
-        val next = RouteLabels.describe(best, alternatives)
+        val next = RouteLabels.describe(best, alternatives, weightT)
         val index = next.indexOfFirst { it.route === selectedRoute }.coerceAtLeast(0)
         return RouteChoiceState(next, index)
     }
@@ -126,6 +134,6 @@ data class RouteChoiceState(val choices: List<RouteChoice>, val selected: Int) {
 
     companion object {
         /** A new route alone (alternatives still to come). */
-        fun of(best: Route) = RouteChoiceState(RouteLabels.describe(best, emptyList()), 0)
+        fun of(best: Route, weightT: Double = TollSystems.HEAVY_T) = RouteChoiceState(RouteLabels.describe(best, emptyList(), weightT), 0)
     }
 }
