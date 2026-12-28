@@ -3156,45 +3156,6 @@ fun ScaleBar(map: org.maplibre.android.maps.MapLibreMap, modifier: Modifier = Mo
 }
 
 @Composable
-private fun BorderNoticeCard(notice: BorderNotice, onDetails: () -> Unit, onClose: () -> Unit) {
-    Surface(
-        modifier = Modifier.padding(end = 16.dp).width(440.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xF21E293B),
-        shadowElevation = 8.dp
-    ) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(notice.country, color = Color(0xFF1E293B), fontWeight = FontWeight.Bold,
-                    modifier = Modifier.background(Color.White, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
-                Spacer(Modifier.width(10.dp))
-                Text(notice.headline, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f))
-                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, "Schließen", tint = Color.White)
-                }
-            }
-            notice.speed?.let { speed ->
-                Spacer(Modifier.height(8.dp))
-                Text(notice.speedLabel ?: "Tempolimits", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium)
-                Text(speed, color = Color.White, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-                notice.speedNote?.let { Text(it, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            }
-            notice.notices.forEach { (title, text) ->
-                Spacer(Modifier.height(8.dp))
-                Text(title, color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
-                Text(text, color = Color.White, style = MaterialTheme.typography.bodySmall)
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(notice.footer, color = Color.White.copy(alpha = 0.6f), style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-                TextButton(onClick = onDetails) { Text("Alle Regeln", color = Color(0xFF93C5FD)) }
-            }
-        }
-    }
-}
-
-@Composable
 private fun TrafficRulesDialog(rules: com.example.campernavigator.country.TrafficRules, vehicle: Set<String>, onClose: () -> Unit) {
     AlertDialog(
         onDismissRequest = onClose,

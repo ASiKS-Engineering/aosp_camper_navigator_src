@@ -84,13 +84,24 @@ data class BorderNotice(
     val countryName: String,
     /** "Grenze nach Österreich in 2,4 km" or "Willkommen in Österreich" */
     val headline: String,
+    /** Vehicle classes the limits apply to, e.g. "Pkw / Wohnmobil bis 3,5 t / Gespann" */
     val speedLabel: String?,
-    val speed: String?,
+    /** Legal limits in km/h (null: none or unknown) */
+    val speedUrban: Int?,
+    val speedRural: Int?,
+    val speedExpressway: Int?,
+    val speedMotorway: Int?,
     val speedNote: String?,
-    /** title to text of the most important notices for the vehicle */
-    val notices: List<Pair<String, String>>,
+    /** The most important notices for the vehicle */
+    val notices: List<BorderNoticeLine>,
+    /** null without traffic rules in the country pack */
+    val emergencyNumber: String?,
+    /** "Stand 2026-12 · ungeprüft" or "Keine Verkehrsregeln im Länderpaket." */
     val footer: String,
 )
+
+/** One notice of a [BorderNotice]; [category] picks the symbol (toll, winter, alcohol, …). */
+data class BorderNoticeLine(val category: String, val title: String, val text: String)
 
 /** An installed country pack as the map management shows it. */
 data class CountryInfo(
@@ -1205,11 +1216,15 @@ class MapViewModel(
             countryName = name,
             headline = headline,
             speedLabel = speed?.label,
-            speed = speed?.summary(),
+            speedUrban = speed?.urban,
+            speedRural = speed?.rural,
+            speedExpressway = speed?.expressway,
+            speedMotorway = speed?.motorway,
             speedNote = speed?.note?.takeIf { it.isNotBlank() },
-            notices = notices.map { it.title to it.text },
+            notices = notices.map { BorderNoticeLine(it.category, it.title, it.text) },
+            emergencyNumber = rules?.emergencyNumber?.takeIf { it.isNotBlank() },
             footer = if (rules == null) "Keine Verkehrsregeln im Länderpaket." else
-                "Notruf ${rules.emergencyNumber} · Stand ${rules.dataAsOf}" + if (rules.reviewed) "" else " · ungeprüft",
+                "Stand ${rules.dataAsOf}" + if (rules.reviewed) "" else " · ungeprüft",
         )
         FileLogger.log("MapViewModel: border notice ${notice.headline} (${notices.size} notices, vehicle $classes)")
         _uiState.update { it.copy(borderNotice = notice) }
